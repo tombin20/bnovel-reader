@@ -25,6 +25,11 @@ import android.webkit.WebViewClient;
 
 import androidx.webkit.WebViewAssetLoader;
 
+import com.google.android.gms.auth.api.signin.GoogleSignIn;
+import com.google.android.gms.auth.api.signin.GoogleSignInAccount;
+import com.google.android.gms.common.api.ApiException;
+import com.google.android.gms.tasks.Task;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -59,6 +64,10 @@ public class MainActivity extends Activity {
     private ValueCallback<Uri[]> fileCb;
     private static final int REQ_FILE = 7731;
     private static final int REQ_AVATAR = 7732;
+    private static final int REQ_DRIVE_SIGNIN = 7733;
+    private static final int REQ_DRIVE_RECOVER = 7734;
+    private volatile String pendingDriveOp = null;
+    private volatile String pendingDriveJson = null;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -160,6 +169,11 @@ public class MainActivity extends Activity {
         web.addJavascriptInterface(new TtsBridge(), "AndroidTTS");
         web.addJavascriptInterface(new AppBridge(), "AndroidApp");
         web.addJavascriptInterface(new DlBridge(), "AndroidDl");
+        web.addJavascriptInterface(new DriveBridge(), "AndroidDrive");
+
+        if (DriveBackup.isAutoEnabled(this) && DriveBackup.isSignedIn(this)) {
+            DriveBackup.scheduleNextMidnight(this);
+        }
 
         if (savedInstanceState != null) web.restoreState(savedInstanceState); else web.loadUrl(HOME);
     }
@@ -172,6 +186,43 @@ public class MainActivity extends Activity {
                 Uri u = data.getData();
                 try { getContentResolver().takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Exception ignored) {}
                 js("window.__avatarPicked && window.__avatarPicked(" + org.json.JSONObject.quote(u.toString()) + ")");
+            }
+            return;
+        }
+        if (req == REQ_DRIVE_SIGNIN) {
+            try {
+                Task<GoogleSignInAccount> task = GoogleSignIn.getSignedInAccountFromIntent(data);
+                GoogleSignInAccount acc = task.getResult(ApiException.class);
+                if (acc != null && acc.getEmail() != null) {
+                    DriveBackup.saveAccount(this, acc.getEmail(), acc.getDisplayName() != null ? acc.getDisplayName() : acc.getEmail());
+                    if (DriveBackup.isAutoEnabled(this)) DriveBackup.scheduleNextMidnight(this);
+                    js("window.__driveSignIn && window.__driveSignIn(true,''," + JSONObject.quote(DriveBackup.getStatusJson(this)) + ")");
+                } else {
+                    js("window.__driveSignIn && window.__driveSignIn(false,'Không lấy được tài khoản Google'," + JSONObject.quote(DriveBackup.getStatusJson(this)) + ")");
+                }
+            } catch (ApiException e) {
+                int code = e.getStatusCode();
+                String msg;
+                if (code == 12501) msg = "Đã hủy đăng nhập";
+                else if (code == 10) msg = "Chưa cấu hình Google OAuth Android cho com.bnovel.reader (SHA-1: A0:DB:E3:7A:41:08:AC:3D:D7:BC:F3:F8:C2:02:71:F3:C3:F8:78:2E)";
+                else msg = "Đăng nhập Google thất bại (mã " + code + ")";
+                js("window.__driveSignIn && window.__driveSignIn(false," + JSONObject.quote(msg) + "," + JSONObject.quote(DriveBackup.getStatusJson(this)) + ")");
+            } catch (Exception e) {
+                js("window.__driveSignIn && window.__driveSignIn(false," + JSONObject.quote(e.getMessage() != null ? e.getMessage() : "Lỗi đăng nhập") + "," + JSONObject.quote(DriveBackup.getStatusJson(this)) + ")");
+            }
+            return;
+        }
+        if (req == REQ_DRIVE_RECOVER) {
+            String op = pendingDriveOp;
+            String j = pendingDriveJson;
+            pendingDriveOp = null;
+            pendingDriveJson = null;
+            if (res == RESULT_OK) {
+                if ("backup".equals(op) && j != null) runDriveBackup(j);
+                else if ("restore".equals(op)) runDriveRestore();
+            } else {
+                if ("backup".equals(op)) js("window.__driveBackupDone && window.__driveBackupDone(false,'Đã hủy cấp quyền Google Drive'," + JSONObject.quote(DriveBackup.getStatusJson(this)) + ")");
+                else if ("restore".equals(op)) js("window.__driveRestoreDone && window.__driveRestoreDone(false,false,'','','Đã hủy cấp quyền Google Drive')");
             }
             return;
         }
@@ -364,7 +415,104 @@ public class MainActivity extends Activity {
         @JavascriptInterface public boolean isRunning(int id) { return DownloadService.isRunning(id); }
         @JavascriptInterface public String snapshot(int id) { return DownloadService.snapshot(getFilesDir(), id); }
         @JavascriptInterface public String readChapter(int id, int pos) { return DlCore.readChapter(getFilesDir(), id, pos); }
+        @JavascriptInterface public boolean writeChapter(int id, int pos, String json) { return DlCore.writeChapter(getFilesDir(), id, pos, json); }
+        @JavascriptInterface public boolean deleteChapter(int id, int pos) { return DlCore.deleteChapter(getFilesDir(), id, pos); }
+        @JavascriptInterface public String pruneMismatched(int id, String tocJson) { return DlCore.pruneMismatched(getFilesDir(), id, tocJson); }
         @JavascriptInterface public void remove(int id) { DownloadService.remove(getFilesDir(), id); }
+    }
+
+    // ================= Sao lưu Google Drive + tự động lúc 00:00 =================
+    void driveNotifyStatus() {
+        js("window.__driveStatus && window.__driveStatus(" + JSONObject.quote(DriveBackup.getStatusJson(this)) + ")");
+    }
+
+    private void runDriveBackup(final String json) {
+        pool.execute(() -> {
+            DriveBackup.Result r = DriveBackup.uploadBackup(MainActivity.this, json);
+            if (!r.ok && r.recoveryIntent != null) {
+                pendingDriveOp = "backup";
+                pendingDriveJson = json;
+                runOnUiThread(() -> {
+                    try { startActivityForResult(r.recoveryIntent, REQ_DRIVE_RECOVER); }
+                    catch (Exception e) {
+                        pendingDriveOp = null; pendingDriveJson = null;
+                        js("window.__driveBackupDone && window.__driveBackupDone(false,'Không mở được hộp thoại cấp quyền Drive'," + JSONObject.quote(DriveBackup.getStatusJson(MainActivity.this)) + ")");
+                    }
+                });
+                return;
+            }
+            js("window.__driveBackupDone && window.__driveBackupDone(" + r.ok + "," + JSONObject.quote(r.msg != null ? r.msg : "") + "," + JSONObject.quote(DriveBackup.getStatusJson(MainActivity.this)) + ")");
+        });
+    }
+
+    private void runDriveRestore() {
+        pool.execute(() -> {
+            DriveBackup.Result r = DriveBackup.downloadBackup(MainActivity.this);
+            if (!r.ok && r.recoveryIntent != null) {
+                pendingDriveOp = "restore";
+                pendingDriveJson = null;
+                runOnUiThread(() -> {
+                    try { startActivityForResult(r.recoveryIntent, REQ_DRIVE_RECOVER); }
+                    catch (Exception e) {
+                        pendingDriveOp = null;
+                        js("window.__driveRestoreDone && window.__driveRestoreDone(false,false,'','','Không mở được hộp thoại cấp quyền Drive')");
+                    }
+                });
+                return;
+            }
+            js("window.__driveRestoreDone && window.__driveRestoreDone(" + r.ok + "," + r.notFound + "," + JSONObject.quote(r.json != null ? r.json : "") + "," + JSONObject.quote(r.modifiedTime != null ? r.modifiedTime : "") + "," + JSONObject.quote(r.msg != null ? r.msg : "") + ")");
+        });
+    }
+
+    private class DriveBridge {
+        @JavascriptInterface public String status() { return DriveBackup.getStatusJson(MainActivity.this); }
+
+        @JavascriptInterface
+        public void signIn() {
+            runOnUiThread(() -> {
+                try {
+                    startActivityForResult(DriveBackup.getSignInClient(MainActivity.this).getSignInIntent(), REQ_DRIVE_SIGNIN);
+                } catch (Exception e) {
+                    js("window.__driveSignIn && window.__driveSignIn(false," + JSONObject.quote("Không mở được đăng nhập Google: " + e.getMessage()) + "," + JSONObject.quote(DriveBackup.getStatusJson(MainActivity.this)) + ")");
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void signOut() {
+            runOnUiThread(() -> {
+                try {
+                    DriveBackup.getSignInClient(MainActivity.this).signOut().addOnCompleteListener(t -> {
+                        DriveBackup.clearAccount(MainActivity.this);
+                        driveNotifyStatus();
+                    });
+                } catch (Exception e) {
+                    DriveBackup.clearAccount(MainActivity.this);
+                    driveNotifyStatus();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void saveSnapshot(final String json) {
+            pool.execute(() -> DriveBackup.saveSnapshot(MainActivity.this, json));
+        }
+
+        @JavascriptInterface
+        public void backupNow(final String json) {
+            runDriveBackup(json);
+        }
+
+        @JavascriptInterface
+        public void restoreNow() {
+            runDriveRestore();
+        }
+
+        @JavascriptInterface
+        public String setAuto(boolean enabled) {
+            DriveBackup.setAutoBackup(MainActivity.this, enabled);
+            return DriveBackup.getStatusJson(MainActivity.this);
+        }
     }
 
     // ================= Sách nói (Google TTS) =================

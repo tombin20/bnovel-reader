@@ -1,5 +1,8 @@
 package com.bnovel.reader;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -10,8 +13,10 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -157,6 +162,64 @@ final class DlCore {
         } catch (IOException e) {
             return "";
         }
+    }
+
+    static boolean writeChapter(File filesDir, int id, int pos, String json) {
+        try {
+            File root = new File(filesDir, "dl/" + id);
+            root.mkdirs();
+            writeAtomic(new File(root, pos + ".json"), json);
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    static boolean deleteChapter(File filesDir, int id, int pos) {
+        File f = new File(filesDir, "dl/" + id + "/" + pos + ".json");
+        return !f.exists() || f.delete();
+    }
+
+    // Xóa các chương đã tải bị lệch vị trí/tiêu đề sau khi tác giả chèn/sắp xếp lại chương trên web.
+    // Trả về JSON mảng các position vẫn khớp tiêu đề.
+    static String pruneMismatched(File filesDir, int id, String tocJson) {
+        JSONArray keep = new JSONArray();
+        try {
+            JSONArray arr = new JSONArray(tocJson);
+            Map<Integer, String> expected = new HashMap<>();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject item = arr.optJSONObject(i);
+                if (item == null) continue;
+                expected.put(item.optInt("position", -1), item.optString("title", "").trim());
+            }
+            File root = new File(filesDir, "dl/" + id);
+            File[] fs = root.listFiles();
+            if (fs != null) {
+                for (File f : fs) {
+                    String n = f.getName();
+                    if (!n.endsWith(".json")) continue;
+                    int pos;
+                    try { pos = Integer.parseInt(n.substring(0, n.length() - 5)); }
+                    catch (NumberFormatException e) { continue; }
+                    if (!expected.containsKey(pos)) {
+                        f.delete();
+                        continue;
+                    }
+                    String expTitle = expected.get(pos);
+                    boolean valid = false;
+                    try (FileInputStream in = new FileInputStream(f)) {
+                        JSONObject ch = new JSONObject(new String(readAll(in), StandardCharsets.UTF_8));
+                        String gotTitle = ch.optString("title", "").trim();
+                        if (expTitle.isEmpty() || gotTitle.isEmpty() || expTitle.equals(gotTitle)) {
+                            valid = true;
+                        }
+                    } catch (Exception ignored) {}
+                    if (valid) keep.put(pos);
+                    else f.delete();
+                }
+            }
+        } catch (Exception ignored) {}
+        return keep.toString();
     }
 
     static void deleteRecursive(File f) {

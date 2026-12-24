@@ -43,6 +43,11 @@ const ICON = {
   scrollV: SV('<path d="M12 4v16M8 8l4-4 4 4M8 16l4 4 4-4"/>'),
   pageH: SV('<path d="M4 12h16M8 8l-4 4 4 4M16 8l4 4-4 4"/>'),
   phones: SV('<path d="M4 15v-3a8 8 0 0116 0v3"/><rect x="3" y="14" width="4" height="6.5" rx="1.6"/><rect x="17" y="14" width="4" height="6.5" rx="1.6"/>'),
+  refresh: SV('<path d="M20 12a8 8 0 11-2.34-5.66L20 8.5"/><path d="M20 4v4.5h-4.5"/>'),
+  edit: SV('<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 013 3L7 19l-4 1 1-4z"/>'),
+  folderX: SV('<path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/><path d="M9.5 11.5l5 5M14.5 11.5l-5 5"/>'),
+  info: SV('<circle cx="12" cy="12" r="9"/><path d="M12 10v6"/><circle cx="12" cy="7.5" r=".8" fill="currentColor"/>'),
+  cloud: SV('<path d="M6.5 19h11a4.5 4.5 0 00.9-8.9A6 6 0 006.7 8.4 4 4 0 006.5 19z"/>'),
 };
 const native = window.AndroidTTS || null;
 const APP_VER = native && window.AndroidApp ? (window.AndroidApp.versionName() || "") : "";
@@ -57,8 +62,13 @@ let fav = ls.get("fav", []);            // [{id,title,cover,chapters}]
 let hist = ls.get("hist", {});          // {sid:{id,title,cover,pos,ct,p,t}}
 let dl = ls.get("dl", {});              // {sid:{story,chapters,have:[pos],imgs:[file]}}
 let acct = ls.get("acct", null);        // {token,user}
-let stats = ls.get("stats", {});        // {sid:{title,cover,r,l}} giây
+let stats = ls.get("stats", {});        // {sid:{title,cover,series,r,l}} giây
 let days = ls.get("days", {});          // {"YYYY-MM-DD":[đọc,nghe]}
+let custom = ls.get("custom", {});      // {sid:{title?,hasCov?}} tùy chỉnh tên/bìa
+const customCov = {};                   // {sid:objectURL}
+const saveCustom = () => ls.set("custom", custom);
+const storyTitle = s => { if (!s) return ""; const c = custom[s.id]; return (c && c.title) ? c.title : (s.title || ""); };
+const storyCover = (s, w = 600) => { if (!s) return ""; if (customCov[s.id]) return customCov[s.id]; return img(s.cover, w); };
 let imgHave = new Set(ls.get("imgs", []));
 let queue = ls.get("queue", []);        // thao tác đồng bộ chưa gửi được
 const saveImgs = () => ls.set("imgs", [...imgHave]);
@@ -328,14 +338,124 @@ async function getToc(id) {
   catch (e) { if (dl[id]) return dl[id].chapters; throw e; }
 }
 const memo = {};
-async function getChapter(sid, pos) {
+const chTitleMatch = (ch, exp) => {
+  if (!ch) return false;
+  if (!exp || !ch.title) return true;
+  return String(ch.title).trim() === String(exp).trim();
+};
+async function clearStoryCache(sid) {
+  const pref = sid + ":";
+  for (const k of Object.keys(memo)) if (k.startsWith(pref)) delete memo[k];
+  const pfk = ls.get("pfk", []), keep = [];
+  for (const k of pfk) {
+    if (k.startsWith("pf:" + pref)) { try { await chDel(k); } catch {} }
+    else keep.push(k);
+  }
+  ls.set("pfk", keep);
+}
+async function getChapter(sid, pos, expectedTitle = "", forceOnline = false) {
   const k = sid + ":" + pos;
-  if (memo[k]) return memo[k];
-  try { const c = await chGet(k); if (c) return c; } catch {}
-  try { const c = await chGet("pf:" + k); if (c) { memo[k] = c; return c; } } catch {}
-  if (window.AndroidDl) { try { const t = window.AndroidDl.readChapter(+sid, +pos); if (t) return JSON.parse(t); } catch {} }
-  const c = (await api(`/api/chapter?story=${sid}&pos=${pos}`)).chapter;
-  memo[k] = c; cachePf(k, c); return c;
+  let fallback = null;
+  if (!forceOnline) {
+    if (memo[k]) {
+      if (chTitleMatch(memo[k], expectedTitle)) return memo[k];
+      fallback = memo[k]; delete memo[k];
+    }
+    try {
+      const c = await chGet(k);
+      if (c) {
+        if (chTitleMatch(c, expectedTitle)) return c;
+        if (!fallback) fallback = c;
+      }
+    } catch {}
+    try {
+      const c = await chGet("pf:" + k);
+      if (c) {
+        if (chTitleMatch(c, expectedTitle)) { memo[k] = c; return c; }
+        if (!fallback) fallback = c;
+      }
+    } catch {}
+    if (window.AndroidDl) {
+      try {
+        const t = window.AndroidDl.readChapter(+sid, +pos);
+        if (t) {
+          const c = JSON.parse(t);
+          if (chTitleMatch(c, expectedTitle)) return c;
+          if (!fallback) fallback = c;
+        }
+      } catch {}
+    }
+  }
+  try {
+    const c = (await api(`/api/chapter?story=${sid}&pos=${pos}`)).chapter;
+    memo[k] = c; cachePf(k, c);
+    // Nếu truyện đã tải offline, tự cập nhật lại file chương vừa tải mới để lần sau đọc offline không bị lệch
+    if (dl[sid]) {
+      if (window.AndroidDl && window.AndroidDl.writeChapter) {
+        try { window.AndroidDl.writeChapter(+sid, +pos, JSON.stringify(c)); } catch {}
+      } else {
+        try { await chPut(k, c); } catch {}
+      }
+      if (!dl[sid].have.includes(+pos)) { dl[sid].have.push(+pos); ls.set("dl", dl); }
+    }
+    return c;
+  } catch (e) {
+    if (fallback) { toast("Không có mạng, đang hiển thị bản đã lưu"); return fallback; }
+    throw e;
+  }
+}
+// Tải lại thông tin + mục lục truyện từ máy chủ, dọn sạch cache cũ và các chương đã tải bị lệch vị trí/tiêu đề
+async function reloadStory(id) {
+  const [sr, tr] = await Promise.all([api("/api/story?id=" + id), api("/api/chapters?story=" + id)]);
+  const s = sr.story, toc = tr.chapters || [];
+  await clearStoryCache(id);
+  storiesCache = null;
+  const fi = fav.findIndex(f => f.id === id);
+  if (fi >= 0) {
+    fav[fi] = Object.assign({}, fav[fi], { title: s.title, cover: s.cover, chapters: toc.length });
+    ls.set("fav", fav);
+  }
+  if (hist[id]) {
+    hist[id].title = s.title; hist[id].cover = s.cover; hist[id].n = toc.length;
+    if (hist[id].ct) {
+      const m = toc.find(c => c.title && c.title.trim() === hist[id].ct.trim());
+      if (m && m.position !== hist[id].pos) hist[id].pos = m.position;
+    }
+    ls.set("hist", hist);
+  }
+  if (stats[id]) {
+    stats[id].title = s.title; stats[id].cover = s.cover;
+    if (s.series) stats[id].series = s.series;
+    ls.set("stats", stats);
+  }
+  let pruned = 0;
+  if (dl[id]) {
+    const d = dl[id], oldN = (d.have || []).length;
+    d.story = { id, title: s.title, cover: s.cover, description: s.description, authors: s.authors, illustrators: s.illustrators, genres: s.genres, status: s.status, series: s.series };
+    d.chapters = toc.map(c => ({ position: c.position, title: c.title }));
+    if (window.AndroidDl && window.AndroidDl.pruneMismatched) {
+      try {
+        const kept = JSON.parse(window.AndroidDl.pruneMismatched(+id, JSON.stringify(d.chapters)));
+        d.have = Array.isArray(kept) ? kept : [];
+      } catch {}
+    } else {
+      const expMap = new Map(toc.map(c => [c.position, (c.title || "").trim()]));
+      const kept = [];
+      for (const p of (d.have || [])) {
+        const exp = expMap.get(p);
+        if (exp == null) { try { await chDel(id + ":" + p); } catch {} continue; }
+        try {
+          const ch = await chGet(id + ":" + p);
+          if (ch && chTitleMatch(ch, exp)) kept.push(p);
+          else await chDel(id + ":" + p);
+        } catch { try { await chDel(id + ":" + p); } catch {} }
+      }
+      d.have = kept;
+    }
+    pruned = Math.max(0, oldN - d.have.length);
+    ls.set("dl", dl);
+  }
+  return { story: s, toc, pruned };
 }
 // lưu tạm các chương đã đọc / tải trước để đọc lại không cần mạng (giữ tối đa 80 chương gần nhất)
 async function cachePf(k, c) {
@@ -361,8 +481,9 @@ let statDirty = false, statSyncDirty = false, statsErr = "";
 // kind: 0 = đọc (không bấm nghe), 1 = nghe
 function addTime(story, kind, sec) {
   if (!(sec > 0)) return;
-  const s = stats[story.id] || (stats[story.id] = { title: story.title, cover: story.cover, r: 0, l: 0 });
+  const s = stats[story.id] || (stats[story.id] = { title: story.title, cover: story.cover, series: story.series || "", r: 0, l: 0 });
   s.title = story.title; s.cover = story.cover;
+  if (story.series) s.series = story.series;
   if (kind) s.l += sec; else s.r += sec;
   const d = days[dayKey()] || (days[dayKey()] = [0, 0]); d[kind] += sec;
   statDirty = true; statSyncDirty = true;
@@ -378,9 +499,10 @@ function mergeStats(sv, dv) {
   let ch = false;
   for (const [id, x] of Object.entries(sv || {})) {
     const l = stats[id], r = +x.r || 0, li = +x.l || 0;
-    if (!l) { stats[id] = { title: x.title || "", cover: x.cover || "", r, l: li }; ch = true; continue; }
+    if (!l) { stats[id] = { title: x.title || "", cover: x.cover || "", series: x.series || "", r, l: li }; ch = true; continue; }
     if (r > l.r) { l.r = r; ch = true; } if (li > l.l) { l.l = li; ch = true; }
     if (!l.title && x.title) { l.title = x.title; l.cover = x.cover || l.cover; ch = true; }
+    if (!l.series && x.series) { l.series = x.series; ch = true; }
   }
   for (const [k, v] of Object.entries(dv || {})) {
     const l = days[k], a = +v[0] || 0, b = +v[1] || 0;
@@ -483,11 +605,13 @@ function copyText(t) {
   fb();
 }
 
-// ---------- Sao lưu: gộp dữ liệu + tự ghi vào file người dùng chọn ----------
+// ---------- Sao lưu: gộp dữ liệu + Google Drive (tự động lúc 00:00 mỗi ngày) ----------
 function buildBackup() {
   const c = Object.assign({}, cfg); ["bg", "avatar", "autoBk", "fonts", "rbg"].forEach(k => delete c[k]);
   if (String(c.font).startsWith("cf_")) c.font = "serif";
-  return JSON.stringify({ app: "bnovel-reader", v: 1, t: Date.now(), cfg: c, fav, hist, stats, days, bm });
+  const customTitles = {};
+  for (const [id, v] of Object.entries(custom || {})) if (v && v.title) customTitles[id] = { title: v.title };
+  return JSON.stringify({ app: "bnovel-reader", v: 2, t: Date.now(), cfg: c, fav, hist, stats, days, bm, custom: customTitles });
 }
 function importBackup(o) {
   mergeStats(o.stats, o.days);
@@ -496,9 +620,97 @@ function importBackup(o) {
   ls.set("hist", hist); ls.set("fav", fav);
   for (const [sid, arr] of Object.entries(o.bm || {})) { const cur = bm[sid] || (bm[sid] = []); for (const b of arr) if (!cur.some(c => c.pos === b.pos && c.p === b.p)) cur.push(b); }
   saveBm();
+  if (o.custom && typeof o.custom === "object") {
+    for (const [sid, v] of Object.entries(o.custom)) {
+      if (v && v.title) { const c = custom[sid] || (custom[sid] = {}); if (!c.title) c.title = v.title; }
+    }
+    saveCustom();
+  }
   if (o.cfg) { const keep = { base: cfg.base, bg: cfg.bg, avatar: cfg.avatar, autoBk: cfg.autoBk, fonts: cfg.fonts, rbg: cfg.rbg }; Object.assign(cfg, o.cfg, keep); if (!FONTS[cfg.font]) cfg.font = "serif"; saveCfg(); applyTheme(); }
   if (acct) syncStats();
+  syncDriveSnapshot();
 }
+const hasDrive = () => !!(window.AndroidDrive && AndroidDrive.status);
+let driveState = null, driveBusy = false, driveAfterLogin = false, driveSilent = false;
+function readDriveState() {
+  if (!hasDrive()) return null;
+  try { driveState = JSON.parse(AndroidDrive.status()); } catch { driveState = null; }
+  return driveState;
+}
+function syncDriveSnapshot() {
+  if (!hasDrive()) return;
+  try { AndroidDrive.saveSnapshot(buildBackup()); } catch {}
+}
+window.__driveStatus = json => {
+  try { driveState = JSON.parse(json); } catch {}
+  if (tab === "set" && !stack.length) renderSettings();
+};
+window.__driveSignIn = (ok, msg, json) => {
+  driveBusy = false;
+  try { driveState = JSON.parse(json); } catch {}
+  if (!ok) {
+    toast(msg || "Đăng nhập Google Drive thất bại");
+    if (tab === "set" && !stack.length) renderSettings();
+    return;
+  }
+  toast("Đã đăng nhập Google Drive: " + ((driveState && driveState.email) || ""));
+  syncDriveSnapshot();
+  // Kiểm tra xem đã có bản sao lưu trên Drive chưa để gợi ý khôi phục hoặc tạo bản đầu tiên
+  driveBusy = true; driveAfterLogin = true;
+  try { AndroidDrive.restoreNow(); } catch { driveBusy = false; driveAfterLogin = false; }
+  if (tab === "set" && !stack.length) renderSettings();
+};
+window.__driveBackupDone = (ok, msg, json) => {
+  driveBusy = false;
+  const silent = driveSilent; driveSilent = false;
+  try { driveState = JSON.parse(json); } catch {}
+  if (!silent) toast(msg || (ok ? "Đã sao lưu lên Google Drive" : "Sao lưu Google Drive lỗi"));
+  if (tab === "set" && !stack.length) renderSettings();
+};
+window.__driveRestoreDone = (ok, notFound, dataJson, modTime, msg) => {
+  driveBusy = false;
+  const afterLogin = driveAfterLogin; driveAfterLogin = false;
+  if (afterLogin) {
+    if (ok && dataJson) {
+      try {
+        const o = JSON.parse(dataJson);
+        if (o.app === "bnovel-reader") {
+          const when = o.t ? new Date(o.t).toLocaleString("vi-VN") : (modTime || "");
+          if (confirm(`Tìm thấy bản sao lưu trên Google Drive${when ? " (" + when + ")" : ""}.\nBạn có muốn khôi phục dữ liệu không?`)) {
+            importBackup(o);
+            toast("Đã khôi phục dữ liệu từ Google Drive");
+            if (tab === "set") renderSettings(); else if (tab === "lib") renderLib();
+            return;
+          }
+        }
+      } catch {}
+    } else if (notFound) {
+      driveBusy = true; driveSilent = false;
+      try { AndroidDrive.backupNow(buildBackup()); } catch { driveBusy = false; }
+    }
+    if (tab === "set" && !stack.length) renderSettings();
+    return;
+  }
+  if (!ok) {
+    toast(msg || "Không khôi phục được từ Google Drive");
+    if (tab === "set" && !stack.length) renderSettings();
+    return;
+  }
+  try {
+    const o = JSON.parse(dataJson);
+    if (o.app !== "bnovel-reader") throw 0;
+    const when = o.t ? new Date(o.t).toLocaleString("vi-VN") : "";
+    const nFav = (o.fav || []).length, nStat = Object.keys(o.stats || {}).length;
+    if (!confirm(`Khôi phục bản sao lưu từ Google Drive?\nThời gian: ${when || "Không rõ"}\nGồm ${nFav} truyện theo dõi, ${nStat} truyện có thống kê.`)) return;
+    importBackup(o);
+    toast("Đã khôi phục dữ liệu từ Google Drive");
+    if (tab === "set") renderSettings(); else if (tab === "lib") renderLib();
+  } catch {
+    toast("File sao lưu trên Google Drive không hợp lệ");
+  }
+};
+document.addEventListener("visibilitychange", () => { if (document.hidden) syncDriveSnapshot(); });
+setInterval(() => { if (!document.hidden && hasDrive()) syncDriveSnapshot(); }, 60000);
 const hasBk = () => !!(window.AndroidApp && AndroidApp.pickBackupFile && AndroidApp.writeText && AndroidApp.readText);
 let bkBusy = false, bkManual = false, bkReadCb = null;
 function bkWrite(manual) {
@@ -587,14 +799,250 @@ function go(t) {
 $("#tabs").addEventListener("click", e => { const b = e.target.closest("[data-tab]"); if (b) { while (stack.length) pop(); go(b.dataset.tab); } });
 $("#syncb").onclick = () => sync(true);
 view.addEventListener("scroll", () => $("#top").classList.toggle("sc", view.scrollTop > 6), { passive: true });
+// Nạp ảnh bìa tùy chỉnh đã lưu trong IndexedDB
+async function customCovSet(id, file) {
+  const bmp = await loadBmp(file), bw = bmp.width, bh = bmp.height;
+  const W = 360, H = 540;
+  const cv = document.createElement("canvas"); cv.width = W; cv.height = H;
+  const ctx = cv.getContext("2d"), sc = Math.max(W / bw, H / bh);
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(bmp, (W - bw * sc) / 2, (H - bh * sc) / 2, bw * sc, bh * sc);
+  if (bmp.close) bmp.close();
+  const blob = await toBlob(cv, 0.84);
+  await chPut("cov:" + id, blob);
+  if (customCov[id]) URL.revokeObjectURL(customCov[id]);
+  customCov[id] = URL.createObjectURL(blob);
+  const c = custom[id] || (custom[id] = {});
+  c.hasCov = true; saveCustom();
+}
+async function customCovClear(id) {
+  try { await chDel("cov:" + id); } catch {}
+  if (customCov[id]) { URL.revokeObjectURL(customCov[id]); delete customCov[id]; }
+  if (custom[id]) {
+    delete custom[id].hasCov;
+    if (!custom[id].title) delete custom[id];
+    saveCustom();
+  }
+}
+(async () => {
+  let loaded = false;
+  for (const [id, c] of Object.entries(custom)) {
+    if (!c || !c.hasCov) continue;
+    try {
+      const b = await chGet("cov:" + id);
+      if (b) { customCov[id] = URL.createObjectURL(b); loaded = true; }
+    } catch {}
+  }
+  if (loaded && !stack.length) {
+    if (tab === "lib") renderLib();
+    else if (tab === "stat") renderStats();
+  }
+})();
+
+let libLpAt = 0;
+function bindLongPress(root, selector, getId, onChanged) {
+  let t = 0, pt = null, curEl = null;
+  const cancel = () => { clearTimeout(t); t = 0; pt = null; curEl = null; };
+  root.addEventListener("touchstart", e => {
+    if (e.touches.length !== 1 || e.target.closest("button.x,[data-del],[data-fol]")) return;
+    const item = e.target.closest(selector); if (!item) return;
+    const id = getId(item); if (!id) return;
+    const touch = e.touches[0];
+    pt = { x: touch.clientX, y: touch.clientY }; curEl = item;
+    clearTimeout(t);
+    t = setTimeout(() => {
+      t = 0; if (!pt || !curEl) return;
+      libLpAt = Date.now();
+      if (navigator.vibrate) navigator.vibrate(15);
+      openStoryQuickMenu(id, onChanged);
+      pt = null; curEl = null;
+    }, 480);
+  }, { passive: true });
+  root.addEventListener("touchmove", e => {
+    if (pt && Math.hypot(e.touches[0].clientX - pt.x, e.touches[0].clientY - pt.y) > 10) cancel();
+  }, { passive: true });
+  ["touchend", "touchcancel"].forEach(ev => root.addEventListener(ev, cancel, { passive: true }));
+  root.addEventListener("contextmenu", e => {
+    const item = e.target.closest(selector); if (!item) return;
+    const id = getId(item); if (!id) return;
+    e.preventDefault(); libLpAt = Date.now();
+    openStoryQuickMenu(id, onChanged);
+  });
+}
+
+function getStorySummary(id) {
+  const d = dl[id] && dl[id].story;
+  const f = fav.find(x => x.id === id);
+  const h0 = hist[id];
+  const st = stats[id];
+  const cached = (storiesCache || ls.get("stories", []) || []).find(x => x.id === id);
+  const base = Object.assign({}, st, h0, f, cached, d);
+  base.id = id;
+  base.title = (d && d.title) || (cached && cached.title) || (f && f.title) || (h0 && h0.title) || (st && st.title) || ("Truyện #" + id);
+  base.cover = (d && d.cover) || (cached && cached.cover) || (f && f.cover) || (h0 && h0.cover) || (st && st.cover) || "";
+  return base;
+}
+
+function fmtShortDate(ts) {
+  if (!ts) return "";
+  try {
+    return new Date(ts).toLocaleString("vi-VN", { weekday: "short", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+  } catch { return ""; }
+}
+
+function openStoryQuickMenu(id, onChanged) {
+  const info = getStorySummary(id);
+  const hs = hist[id], d = dl[id], isFav = fav.some(x => x.id === id);
+  const authors = (info.authors || []).join(", ") || info.author || "";
+  const totalCh = (d && d.chapters && d.chapters.length) || info.chapters || (hs && hs.n) || 0;
+  let progHtml = "";
+  if (hs) {
+    const pct = hs.pc != null ? String(hs.pc).replace(".", ",") + "%" : (totalCh ? (Math.min(100, (hs.pos / totalCh) * 100)).toFixed(1).replace(".", ",") + "%" : "");
+    progHtml = `${pct ? `Đã đọc <b>${esc(pct)}</b>` : "Đã đọc"}${hs.ct ? `, vừa đọc <i>${esc(hs.ct)}</i>` : ""}${hs.t ? `, lúc ${esc(fmtShortDate(hs.t))}` : ""}`;
+  } else {
+    progHtml = "Chưa đọc truyện này";
+  }
+  if (d) progHtml += ` · Đã tải <b>${d.have.length}/${d.chapters.length}</b> chương`;
+
+  const sh = openSheet(`
+    <div class="qcard">
+      <img class="qcv" src="${esc(storyCover(info, 400))}" alt="">
+      <div class="qmeta">
+        <b>${esc(storyTitle(info))}</b>
+        ${authors ? `<div class="qsub">${ICON.user}<span>${esc(authors)}</span></div>` : ""}
+        <div class="qsub qsrc"><i class="qdot"></i><span>${info.series ? esc(info.series) : "B-novel"}</span></div>
+      </div>
+    </div>
+    <p class="qprog">${progHtml}</p>
+    <div class="qgrid">
+      <button class="qtile" id="q-edit">${ICON.edit}<span>Sửa thông tin</span></button>
+      <button class="qtile" id="q-reload">${ICON.refresh}<span>Reload truyện</span></button>
+      <button class="qtile" id="q-dl">${ICON.download}<span>${d ? "Cập nhật tải" : "Tải xuống"}</span></button>
+    </div>
+    <div class="qgrid-bot">
+      ${d ? `<button class="qtile warn" id="q-deldl">${ICON.folderX}<span>Xóa dữ liệu tải</span></button>`
+          : `<button class="qtile" id="q-open">${ICON.info}<span>Chi tiết truyện</span></button>`}
+      <button class="qtile danger" id="q-remlib">${ICON.trash}<span>Xóa khỏi thư viện</span></button>
+    </div>
+  `);
+
+  const done = () => { if (onChanged) onChanged(); else if (tab === "lib" && !stack.length) renderLib(); };
+  $("#q-edit", sh).onclick = () => { closeSheet(); openEditStoryMeta(info, done); };
+  $("#q-reload", sh).onclick = async () => {
+    const btn = $("#q-reload", sh);
+    if (btn.classList.contains("busy")) return;
+    btn.classList.add("busy");
+    $("svg", btn).classList.add("spin");
+    try {
+      const r = await reloadStory(id);
+      closeSheet();
+      done();
+      toast(r.pruned ? `Đã reload (${r.toc.length} chương, làm mới ${r.pruned} chương lệch)` : `Đã reload truyện (${r.toc.length} chương)`);
+    } catch (e) {
+      btn.classList.remove("busy"); $("svg", btn).classList.remove("spin");
+      toast("Reload thất bại: " + e.message);
+    }
+  };
+  $("#q-dl", sh).onclick = async () => {
+    closeSheet();
+    try {
+      const [sr, tr] = await Promise.all([api("/api/story?id=" + id), getToc(id)]);
+      startDownload(sr.story, tr, done);
+    } catch (e) { toast("Không lấy được danh sách chương: " + e.message); }
+  };
+  if ($("#q-open", sh)) $("#q-open", sh).onclick = () => { closeSheet(); openStory(id); };
+  if ($("#q-deldl", sh)) $("#q-deldl", sh).onclick = async () => {
+    if (!confirm("Xóa dữ liệu tải xuống (chữ và ảnh offline) của truyện này?")) return;
+    closeSheet();
+    await deleteDl(id);
+    done();
+    toast("Đã xóa dữ liệu tải xuống");
+  };
+  $("#q-remlib", sh).onclick = async () => {
+    if (!confirm("Xóa truyện này khỏi thư viện (kệ sách và lịch sử đọc)?")) return;
+    closeSheet();
+    if (isFav) {
+      fav = fav.filter(x => x.id !== id); ls.set("fav", fav);
+      pushOp("DELETE", "/api/follow?story=" + id, null);
+    }
+    if (hist[id]) {
+      delete hist[id]; ls.set("hist", hist);
+      if (acct) pushOp("DELETE", "/api/history?story=" + id);
+    }
+    syncDriveSnapshot();
+    done();
+    toast("Đã xóa khỏi thư viện");
+  };
+}
+
+function openEditStoryMeta(info, onChanged) {
+  const id = info.id;
+  const curCustom = custom[id] || {};
+  let pickedFile = null, resetCov = false;
+  const sh = openSheet(`
+    <div class="set">
+      <h3>Chỉnh sửa thông tin</h3>
+      <div class="qedit-cov">
+        <img id="qe-img" src="${esc(storyCover(info, 400))}" alt="">
+        <div class="qedit-btns">
+          <button class="btn solid" id="qe-pick">Chọn ảnh bìa mới</button>
+          <button class="btn" id="qe-covrs" ${curCustom.hasCov ? "" : "hidden"}>Khôi phục bìa gốc</button>
+        </div>
+      </div>
+      <input type="file" id="qe-file" accept="image/*" hidden>
+      <div class="stp"><label>Tên truyện hiển thị</label></div>
+      <div class="r"><input id="qe-ttl" style="flex:1" value="${esc(curCustom.title || info.title)}" placeholder="${esc(info.title)}"></div>
+      ${curCustom.title ? `<div class="chips" style="margin-bottom:8px"><button class="chip" id="qe-ttlrs">Khôi phục tên gốc</button></div>` : ""}
+      <div class="r" style="margin-top:12px"><button class="btn" id="qe-cancel" style="flex:1">Hủy</button><button class="btn solid" id="qe-save" style="flex:1">Lưu thay đổi</button></div>
+    </div>
+  `);
+  const imgEl = $("#qe-img", sh), ttlEl = $("#qe-ttl", sh), fileEl = $("#qe-file", sh), covRs = $("#qe-covrs", sh);
+  let prevTmpUrl = "";
+  $("#qe-pick", sh).onclick = () => fileEl.click();
+  fileEl.onchange = () => {
+    const f = fileEl.files && fileEl.files[0]; if (!f) return;
+    pickedFile = f; resetCov = false;
+    if (prevTmpUrl) URL.revokeObjectURL(prevTmpUrl);
+    prevTmpUrl = URL.createObjectURL(f);
+    imgEl.src = prevTmpUrl; covRs.hidden = false;
+  };
+  covRs.onclick = () => {
+    pickedFile = null; resetCov = true;
+    imgEl.src = img(info.cover, 400); covRs.hidden = true;
+  };
+  if ($("#qe-ttlrs", sh)) $("#qe-ttlrs", sh).onclick = () => { ttlEl.value = info.title; };
+  $("#qe-cancel", sh).onclick = () => { if (prevTmpUrl) URL.revokeObjectURL(prevTmpUrl); closeSheet(); };
+  $("#qe-save", sh).onclick = async () => {
+    const newTitle = ttlEl.value.trim();
+    try {
+      if (pickedFile) await customCovSet(id, pickedFile);
+      else if (resetCov) await customCovClear(id);
+      if (newTitle && newTitle !== info.title) {
+        const c = custom[id] || (custom[id] = {});
+        c.title = newTitle; saveCustom();
+      } else if (custom[id]) {
+        delete custom[id].title;
+        if (!custom[id].hasCov) delete custom[id];
+        saveCustom();
+      }
+      if (prevTmpUrl) URL.revokeObjectURL(prevTmpUrl);
+      closeSheet();
+      syncDriveSnapshot();
+      if (onChanged) onChanged();
+      toast("Đã lưu thông tin truyện");
+    } catch { toast("Không xử lý được ảnh bìa"); }
+  };
+}
+
 app.addEventListener("click", e => {
+  if (Date.now() - libLpAt < 700) return;
   const c = e.target.closest("[data-id]"); if (c && !e.target.closest("[data-del]")) openStory(+c.dataset.id);
   const r = e.target.closest("[data-resume]"); if (r && !e.target.closest("[data-del]")) resume(+r.dataset.resume);
 });
 
 const card = (s, mode) => {
   const bd = (fav.some(f => f.id === s.id) && !(tab === "lib" && libTab === "shelf") ? "♥" : "") + (dl[s.id] ? "⬇" : "");
-  return `<button class="card" ${mode === "resume" ? `data-resume="${s.id}"` : `data-id="${s.id}"`}><div class="cvw"><img class="cv" loading="lazy" src="${esc(img(s.cover, 400))}" alt="">${bd ? `<span class="bd">${bd}</span>` : ""}</div><b>${esc(s.title)}</b></button>`;
+  return `<button class="card" ${mode === "resume" ? `data-resume="${s.id}"` : `data-id="${s.id}"`}><div class="cvw"><img class="cv" loading="lazy" src="${esc(storyCover(s, 400))}" alt="">${bd ? `<span class="bd">${bd}</span>` : ""}</div><b>${esc(storyTitle(s))}</b></button>`;
 };
 const grid = (l, mode) => l.map(s => card(s, mode)).join("");
 const skel = (n = 9) => Array.from({ length: n }, () => `<div class="card sk"><div class="cvw"><div class="cv"></div></div><b></b></div>`).join("");
@@ -611,8 +1059,8 @@ function shelf() {
 const progOf = x => { const h = hist[x.id], n = x.chapters || (dl[x.id] && dl[x.id].chapters.length) || 0; return h && n ? h.pos / n : 0; };
 const tOf = x => (x.t != null ? x.t : (hist[x.id] ? hist[x.id].t : 0));
 function libSortL(l, keepOrder) {          // lọc theo ô tìm kiếm + sắp xếp
-  const q = norm(libQ); const r = q ? l.filter(x => norm(x.title).includes(q)) : l.slice();
-  if (libSort === "name") r.sort((a, b) => String(a.title).localeCompare(String(b.title), "vi"));
+  const q = norm(libQ); const r = q ? l.filter(x => norm(storyTitle(x) + " " + x.title).includes(q)) : l.slice();
+  if (libSort === "name") r.sort((a, b) => String(storyTitle(a)).localeCompare(String(storyTitle(b)), "vi"));
   else if (libSort === "prog") r.sort((a, b) => progOf(b) - progOf(a));
   else if (!keepOrder) r.sort((a, b) => tOf(b) - tOf(a));
   return r;
@@ -694,10 +1142,11 @@ function openDownloads() {
       if ($("#dlgo", body)) $("#dlgo", body).onclick = () => { while (stack.length) pop(); go("set"); };
       return;
     }
-    body.innerHTML = l.map(d => `<div class="li" data-id="${d.story.id}"><img src="${esc(img(d.story.cover, 400))}" alt=""><div class="t"><b>${esc(d.story.title)}</b><small>${d.have.length}/${d.chapters.length} chương${jobs[d.story.id] ? " · đang tải..." : ""}</small></div><button class="x" data-del="${d.story.id}">🗑</button></div>`).join("")
+    body.innerHTML = l.map(d => `<div class="li" data-id="${d.story.id}"><img src="${esc(storyCover(d.story, 400))}" alt=""><div class="t"><b>${esc(storyTitle(d.story))}</b><small>${d.have.length}/${d.chapters.length} chương${jobs[d.story.id] ? " · đang tải..." : ""}</small></div><button class="x" data-del="${d.story.id}">🗑</button></div>`).join("")
       + (acct ? "" : `<p class="muted" style="text-align:center;margin-top:14px">Cần đăng nhập để tải thêm truyện.</p>`);
     $$("[data-del]", body).forEach(b => b.onclick = async e => { e.stopPropagation(); if (!confirm("Xóa các chương đã tải của truyện này?")) return; await deleteDl(+b.dataset.del); draw(); });
   };
+  bindLongPress(body, ".li[data-id]", el => +el.dataset.id, draw);
   draw();
 }
 function renderLib() {
@@ -710,7 +1159,7 @@ function renderLib() {
       return l.length ? `<div class="grid">${grid(l)}</div>` : (libQ ? noMatch : `<p class="empty">Kệ sách còn trống.<br>Mở một truyện rồi bấm <b>♡ Theo dõi</b> để thêm vào đây.${hasBk() && !cfg.autoBk ? `<br><br><button class="btn" id="emprest">Cài lại app? Khôi phục từ file sao lưu</button>` : ""}</p>`);
     }
     const ids = new Set(fav.map(f => f.id)), l = libSortL(Object.values(hist).filter(x => !ids.has(x.id)));
-    return l.length ? l.map(x => `<div class="li" data-resume="${x.id}"><img src="${esc(img(x.cover, 400))}" alt=""><div class="t"><b>${esc(x.title)}</b><small>${esc(x.ct || "")}</small></div><button class="x" data-fol="${x.id}" aria-label="Theo dõi">♡</button><button class="x" data-del="${x.id}" aria-label="Xóa">✕</button></div>`).join("")
+    return l.length ? l.map(x => `<div class="li" data-resume="${x.id}"><img src="${esc(storyCover(x, 400))}" alt=""><div class="t"><b>${esc(storyTitle(x))}</b><small>${esc(x.ct || "")}</small></div><button class="x" data-fol="${x.id}" aria-label="Theo dõi">♡</button><button class="x" data-del="${x.id}" aria-label="Xóa">✕</button></div>`).join("")
       : (libQ ? noMatch : `<p class="empty">Chưa có truyện nào.<br>Truyện bạn đã đọc nhưng chưa theo dõi sẽ hiện ở đây.</p>`);
   };
   view.innerHTML = `${libSearch ? `<div class="libsearch"><input id="libq" type="search" placeholder="Tìm theo tên truyện" value="${esc(libQ)}"></div>` : ""}<div id="libbody">${bodyHtml()}</div>`;
@@ -735,6 +1184,7 @@ $("#srchb").onclick = () => { libSearch = !libSearch; if (!libSearch) libQ = "";
 $("#moreb").onclick = openLibMenu;
 $$("#ltabs button").forEach(b => b.onclick = () => { libTab = b.dataset.lt; renderLib(); });
 $("#srchb").innerHTML = ICON.search; $("#moreb").innerHTML = ICON.more;
+bindLongPress(view, "#libbody .card[data-id], #libbody .li[data-resume]", el => +(el.dataset.id || el.dataset.resume), () => { if (tab === "lib") renderLib(); });
 async function deleteDl(id) {
   const d = dl[id]; if (!d) return;
   if (window.AndroidDl) { try { window.AndroidDl.remove(+id); } catch {} delete jobs[id]; }
@@ -811,24 +1261,73 @@ async function openList(title, path) {
 }
 
 // ---------- Thống kê ----------
-let statSort = "t";
+let statSort = "t", statSeries = "", statStoriesTried = false;
+function buildSeriesMap() {
+  const map = {};
+  (storiesCache || ls.get("stories", []) || []).forEach(x => { if (x && x.series) map[x.id] = x.series; });
+  Object.values(dl).forEach(d => { if (d && d.story && d.story.series) map[d.story.id] = d.story.series; });
+  return map;
+}
 function renderStats() {
-  const list = Object.entries(stats).map(([id, s]) => ({ id: +id, ...s, t: s.r + s.l }));
+  if (!storiesCache && !statStoriesTried) {
+    statStoriesTried = true;
+    stories().then(() => { if (tab === "stat" && !stack.length) renderStats(); }).catch(() => {});
+  }
+  const smap = buildSeriesMap();
+  const allList = Object.entries(stats).map(([id, s]) => {
+    const sid = +id, ser = s.series || smap[sid] || "";
+    if (ser && !s.series) s.series = ser;
+    return { id: sid, ...s, series: ser, t: s.r + s.l };
+  });
+  const serAgg = {};
+  allList.forEach(s => {
+    if (!s.series || !(s.t > 0)) return;
+    const x = serAgg[s.series] || (serAgg[s.series] = { name: s.series, count: 0, r: 0, l: 0, t: 0 });
+    x.count++; x.r += s.r; x.l += s.l; x.t += s.t;
+  });
+  const seriesList = Object.values(serAgg).sort((a, b) => b.t - a.t);
+  if (statSeries && !serAgg[statSeries]) statSeries = "";
+
+  const list = statSeries ? allList.filter(s => s.series === statSeries) : allList;
   const R = list.reduce((a, s) => a + s.r, 0), L = list.reduce((a, s) => a + s.l, 0), T = R + L;
   const sorted = list.filter(s => s[statSort] > 0).sort((a, b) => b[statSort] - a[statSort]);
   const top = Math.max(1, ...sorted.map(s => s.t));
   const ss = ls.get("statsSync", 0), hhmm = ss ? new Date(ss).toLocaleString("vi-VN", { hour: "2-digit", minute: "2-digit", day: "2-digit", month: "2-digit" }) : "";
-  const note = !acct ? "Thống kê chỉ lưu trên máy này. Liên kết tài khoản (Cài đặt) hoặc dùng Sao lưu để không bị mất khi cài lại app."
-    : statsErr === "nosrv" ? "Máy chủ chưa hỗ trợ đồng bộ thống kê, hãy dùng Sao lưu trong Cài đặt."
+  const note = !acct ? "Thống kê chỉ lưu trên máy này. Liên kết tài khoản (Cài đặt) hoặc dùng Sao lưu Google Drive để không bị mất khi cài lại app."
+    : statsErr === "nosrv" ? "Máy chủ chưa hỗ trợ đồng bộ thống kê, hãy dùng Sao lưu Google Drive trong Cài đặt."
     : ss ? "Đã đồng bộ với tài khoản · " + hhmm : "Chưa đồng bộ, bấm nút đồng bộ ở Cài đặt.";
-  view.innerHTML = `<p class="muted stnote">${esc(note)}</p><div class="stc"><div class="sth">Tổng</div><div class="stbig">${fmt(T)} <small>Tổng thời gian</small></div>
+  const serChips = seriesList.length ? `<div class="stser">
+      <button class="chip ${!statSeries ? "on" : ""}" id="st-all">Tất cả</button>
+      <button class="chip ${statSeries ? "on" : ""}" id="st-ser">${statSeries ? `Series: ${esc(statSeries)}` : `Series (${seriesList.length})`} ▾</button>
+      ${statSeries ? `<button class="chip" id="st-clr" aria-label="Bỏ chọn series">✕</button>` : ""}
+    </div>` : "";
+  view.innerHTML = `<p class="muted stnote">${esc(note)}</p>
+    ${serChips}
+    <div class="stc"><div class="sth">${statSeries ? `Series: ${esc(statSeries)} · ${list.length} bộ` : "Tổng"}</div><div class="stbig">${fmt(T)} <small>Tổng thời gian</small></div>
     <div class="stbar"><i class="r" style="flex:${R || 0.0001}"></i><i class="l" style="flex:${L || 0.0001}"></i></div>
     <div class="stleg"><span><i class="dot r"></i>Đọc<br><b>${fmt(R)}</b></span><span style="text-align:right"><i class="dot l"></i>Nghe<br><b>${fmt(L)}</b></span></div></div>
-    <div class="strk"><b>Xếp hạng</b><div class="seg">${[["t", "Tổng"], ["r", "Đọc"], ["l", "Nghe"]].map(([k, n]) => `<button data-s="${k}" class="${statSort === k ? "on" : ""}">${n}</button>`).join("")}</div></div>
-    ${sorted.length ? sorted.map(s => `<div class="stc sti" data-id="${s.id}"><img src="${esc(img(s.cover, 400))}" alt=""><div class="t"><div class="tl"><b>${esc(s.title)}</b><span>${fmt(s[statSort])}</span></div>
+    <div class="strk"><b>Xếp hạng${statSeries ? " trong series" : ""}</b><div class="seg">${[["t", "Tổng"], ["r", "Đọc"], ["l", "Nghe"]].map(([k, n]) => `<button data-s="${k}" class="${statSort === k ? "on" : ""}">${n}</button>`).join("")}</div></div>
+    ${sorted.length ? sorted.map(s => `<div class="stc sti" data-id="${s.id}"><img src="${esc(storyCover(s, 400))}" alt=""><div class="t"><div class="tl"><b>${esc(storyTitle(s))}</b><span>${fmt(s[statSort])}</span></div>
       <div class="tl"><small>Đọc ${fmt(s.r)}</small><small>Nghe ${fmt(s.l)}</small></div>
       <div class="stbar sm" style="width:${s.t / top * 100}%"><i class="r" style="flex:${s.r || 0.0001}"></i><i class="l" style="flex:${s.l || 0.0001}"></i></div></div></div>`).join("") : `<p class="empty">Chưa có dữ liệu.<br>Thời gian đọc và nghe sẽ được ghi lại khi bạn dùng app.</p>`}`;
   $$("[data-s]", view).forEach(b => b.onclick = () => { statSort = b.dataset.s; renderStats(); });
+  if ($("#st-all", view)) $("#st-all", view).onclick = () => { if (statSeries) { statSeries = ""; renderStats(); } };
+  if ($("#st-clr", view)) $("#st-clr", view).onclick = () => { statSeries = ""; renderStats(); };
+  if ($("#st-ser", view)) $("#st-ser", view).onclick = () => {
+    const allTotal = allList.reduce((a, s) => a + s.t, 0);
+    const sh = openSheet(`<h3>Chọn series thống kê</h3>
+      ${seriesList.length > 6 ? `<div class="chs" style="margin:6px 0 10px"><input id="stsq" type="search" placeholder="Tìm series..." style="width:100%"></div>` : ""}
+      <div id="stsl"></div>`);
+    const drawS = () => {
+      const q = $("#stsq", sh) ? norm($("#stsq", sh).value) : "";
+      const filtered = seriesList.filter(x => !q || norm(x.name).includes(q));
+      $("#stsl", sh).innerHTML = (!q ? `<div class="ch stsi ${!statSeries ? "cur" : ""}" data-ser=""><span><b>Tất cả truyện</b><small>${allList.filter(x => x.t > 0).length} bộ</small></span><em>${fmt(allTotal)}</em></div>` : "")
+        + (filtered.length ? filtered.map(x => `<div class="ch stsi ${statSeries === x.name ? "cur" : ""}" data-ser="${esc(x.name)}"><span><b>${esc(x.name)}</b><small>${x.count} bộ · Đọc ${fmt(x.r)} · Nghe ${fmt(x.l)}</small></span><em>${fmt(x.t)}</em></div>`).join("") : `<p class="empty">Không có series phù hợp</p>`);
+      $$(".stsi", sh).forEach(el => el.onclick = () => { statSeries = el.dataset.ser; closeSheet(); renderStats(); });
+    };
+    if ($("#stsq", sh)) $("#stsq", sh).oninput = drawS;
+    drawS();
+  };
 }
 
 // ---------- Cài đặt ----------
@@ -851,6 +1350,20 @@ function renderSettings() {
     <div class="r"><label>Độ phủ nền: <span id="bgdv">${Math.round(bgAlpha() * 100)}%</span></label><input id="bgd" type="range" min="50" max="96" value="${Math.round(bgAlpha() * 100)}"></div>
     <div class="chips"><button class="chip ${cfg.bg.dim == null ? "on" : ""}" id="bgauto">Độ phủ tự động</button></div>` : ""}
     <p class="muted">Ảnh được tự cắt vừa màn hình, làm mờ và phủ màu giao diện để chữ và bìa truyện luôn rõ, dù chọn ảnh nào.</p>
+    <h4>Sao lưu Google Drive</h4>
+    ${hasDrive() ? (() => {
+      const ds = readDriveState() || {};
+      const lastStr = ds.lastTs ? new Date(ds.lastTs).toLocaleString("vi-VN", { hour: "2-digit", minute: "2-digit", day: "2-digit", month: "2-digit", year: "numeric" }) : "Chưa sao lưu";
+      if (!ds.signedIn) return `<p class="muted">Đăng nhập Google Drive để tự động tạo thư mục <b>B-novel Backup</b> và sao lưu truyện theo dõi, lịch sử đọc, thống kê, đánh dấu và cài đặt lên Drive.</p>
+        <div class="r"><button class="btn solid" id="drv-in" style="flex:1">${driveBusy ? "Đang kết nối..." : "Đăng nhập Google Drive"}</button></div>`;
+      return `<div class="drv-card">
+          <div class="drv-top"><span class="drv-ic">${ICON.cloud}</span><div class="drv-meta"><b>${esc(ds.name || ds.email)}</b><small>${esc(ds.email)}</small><small>Thư mục: <b>${esc(ds.folderName || "B-novel Backup")}</b> · Gần nhất: ${esc(lastStr)}</small>${ds.lastErr ? `<small class="drv-err">Lỗi gần nhất: ${esc(ds.lastErr)}</small>` : ""}</div></div>
+        </div>
+        <div class="r"><label for="drv-auto">Tự động sao lưu mỗi ngày lúc 00:00</label><input type="checkbox" id="drv-auto" ${ds.auto ? "checked" : ""}></div>
+        <p class="muted">Khi bật, app sẽ tự động sao lưu toàn bộ dữ liệu người dùng lên thư mục <b>B-novel Backup</b> trên Google Drive lúc 0h sáng hằng ngày.</p>
+        <div class="r"><button class="btn solid" id="drv-now" style="flex:1">${driveBusy ? "Đang xử lý..." : "Sao lưu ngay"}</button><button class="btn" id="drv-rest" style="flex:1">Khôi phục</button></div>
+        <div class="r"><button class="btn danger" id="drv-out" style="flex:1">Đăng xuất Google Drive</button></div>`;
+    })() : `<p class="muted">Tính năng đăng nhập và sao lưu trực tiếp lên Google Drive chỉ hoạt động trên ứng dụng Android.</p>`}
     <h4>Dữ liệu</h4>
     ${hasBk() ? `<div class="r"><label>Tự sao lưu vào file (Drive / máy)</label></div>
     <p class="muted">${cfg.autoBk ? `Đang bật${cfg.autoBk.t ? ", ghi gần nhất " + new Date(cfg.autoBk.t).toLocaleString("vi-VN", { hour: "2-digit", minute: "2-digit", day: "2-digit", month: "2-digit" }) : ""}. App tự ghi mỗi khi bạn thoát app.` : "Chọn một file một lần, app tự ghi thống kê, lịch sử, đánh dấu, cài đặt vào đó mỗi khi bạn thoát app. Cài lại app hay đổi máy chỉ cần chọn lại file này để khôi phục."}</p>
@@ -867,6 +1380,34 @@ function renderSettings() {
     <h4>Ứng dụng</h4>
     <div class="r"><label>Phiên bản: <b>${esc(APP_VER || "web")}</b></label>${native ? `<button class="btn" id="chkupd">Kiểm tra cập nhật</button>` : ""}</div>
     <p class="empty">B-novel Reader</p></div>`;
+  if ($("#drv-in")) $("#drv-in").onclick = () => {
+    if (driveBusy) return;
+    driveBusy = true; renderSettings();
+    AndroidDrive.signIn();
+  };
+  if ($("#drv-auto")) $("#drv-auto").onchange = e => {
+    const on = e.target.checked;
+    syncDriveSnapshot();
+    try { driveState = JSON.parse(AndroidDrive.setAuto(on)); } catch {}
+    toast(on ? "Đã bật tự động sao lưu mỗi ngày lúc 00:00" : "Đã tắt tự động sao lưu");
+  };
+  if ($("#drv-now")) $("#drv-now").onclick = () => {
+    if (driveBusy) return;
+    driveBusy = true; driveSilent = false; renderSettings();
+    toast("Đang sao lưu lên Google Drive...");
+    AndroidDrive.backupNow(buildBackup());
+  };
+  if ($("#drv-rest")) $("#drv-rest").onclick = () => {
+    if (driveBusy) return;
+    driveBusy = true; driveAfterLogin = false; renderSettings();
+    toast("Đang tải bản sao lưu từ Google Drive...");
+    AndroidDrive.restoreNow();
+  };
+  if ($("#drv-out")) $("#drv-out").onclick = () => {
+    if (!confirm("Đăng xuất Google Drive và tắt tự động sao lưu? Dữ liệu trên máy và trên Drive vẫn được giữ.")) return;
+    AndroidDrive.signOut();
+    toast("Đã đăng xuất Google Drive");
+  };
   if ($("#abnew")) {
     $("#abnew").onclick = () => AndroidApp.pickBackupFile(true);
     $("#abopen").onclick = () => AndroidApp.pickBackupFile(false);
@@ -959,19 +1500,19 @@ async function openStory(id) {
   catch (e) { if (dl[id]) { s = dl[id].story; toc = dl[id].chapters; } else { body.innerHTML = `<p class="err" style="padding-top:90px">${esc(e.message)}</p>`; return; } }
   let descCl = true, asc = true, q = "";
   if (nativeDl) { const sn = dlMerge(id); if (sn && (sn.state === "run" || sn.state === "queued")) jobs[id] = { native: true, done: sn.done, total: sn.total }; }
-  $(".sp-t", el).textContent = s.title;
+  $(".sp-t", el).textContent = storyTitle(s);
   // ảnh nền phía sau: ưu tiên ảnh nền của truyện (như trên web), không có thì dùng bìa
   const bgU = s.banner || s.background || s.backdrop || s.bg_image || s.background_url || s.cover;
   const authors = s.authors || [], illus = s.illustrators || [], alts = s.alts || s.alt_titles || s.altTitles || s.other_names;
   const altTxt = Array.isArray(alts) ? alts.join(", ") : (alts || "");
-  const rows = [illus.length ? `Họa sĩ: ${esc(illus.join(", "))}` : "", altTxt ? `Tên khác: ${esc(altTxt)}` : "", s.series ? `Series: <a id="ser">${esc(s.series)}</a>` : "", s.status ? `Tình trạng: ${esc(s.status)}` : "", `Số chương: ${toc.length}`].filter(Boolean);
+  const rows = [illus.length ? `Họa sĩ: ${esc(illus.join(", "))}` : "", altTxt ? `Tên khác: ${esc(altTxt)}` : "", s.series ? `Series: <a id="ser">${esc(s.series)}</a>` : "", s.status ? `Tình trạng: ${esc(s.status)}` : "", `Số chương: <span id="sp-cnt">${toc.length}</span>`].filter(Boolean);
   body.innerHTML = `<div class="sp-bg"><img src="${esc(img(bgU, 900))}" alt=""></div>
-    <div class="sp-hero"><img class="sp-cv" src="${esc(img(s.cover, 500))}" alt=""><h1>${esc(s.title)}</h1>
+    <div class="sp-hero"><img class="sp-cv" src="${esc(storyCover(s, 500))}" alt=""><h1>${esc(storyTitle(s))}</h1>
       ${authors.length ? `<div class="pills"><span class="pill">${ICON.user}${esc(authors.join(", "))}</span></div>` : ""}
       ${(s.genres || []).length ? `<div class="chips sp-tags">${(s.genres || []).map(g => `<button class="chip" data-g="${esc(g)}">${esc(g)}</button>`).join("")}</div>` : ""}</div>
     <div class="spc"><h3>Thông tin</h3><div class="inf">${rows.join("<br>")}</div></div>
     ${s.description ? `<div class="spc"><h3>Giới thiệu</h3><div class="desc cl" id="ds">${esc(s.description)}</div><button class="more" id="mr">Xem thêm</button></div>` : ""}
-    <div class="spc"><div class="chh"><h3>Mục lục (${toc.length} chương)</h3><button id="so" aria-label="Đảo thứ tự">${ICON.sort}</button></div>
+    <div class="spc"><div class="chh"><h3 id="ch-ttl">Mục lục (${toc.length} chương)</h3><div class="chh-acts"><button id="chrel" aria-label="Tải lại mục lục">${ICON.refresh}</button><button id="so" aria-label="Đảo thứ tự">${ICON.sort}</button></div></div>
       <div class="chs"><input id="chq" type="search" placeholder="Tìm kiếm ${toc.length} chương"></div><div id="chl"></div></div>`;
   el.insertAdjacentHTML("beforeend", `<div class="fabs"><button id="fv"></button><button id="dlb"></button><button id="read" class="big" aria-label="Đọc">${ICON.play}</button></div>`);
   const drawList = () => {
@@ -985,6 +1526,9 @@ async function openStory(id) {
     $("#fv", el).innerHTML = isFav ? ICON.bookmarkOn : ICON.bookmark; $("#fv", el).setAttribute("aria-label", isFav ? "Bỏ theo dõi" : "Theo dõi"); $("#fv", el).classList.toggle("on", isFav);
     $("#dlb", el).innerHTML = job ? `<span class="fp">${job.native ? job.done + "/" + job.total : (d ? d.have.length : 0) + "/" + toc.length}</span>` : d && d.have.length >= toc.length ? ICON.check : ICON.download;
     $("#dlb", el).classList.toggle("on", !!job || !!(d && d.have.length >= toc.length));
+    $("#ch-ttl", body).textContent = `Mục lục (${toc.length} chương)`;
+    $("#chq", body).placeholder = `Tìm kiếm ${toc.length} chương`;
+    if ($("#sp-cnt", body)) $("#sp-cnt", body).textContent = String(toc.length);
     drawList();
   };
   $("#read", el).onclick = () => { const hs = hist[id], i = hs ? Math.max(0, toc.findIndex(c => c.position === hs.pos)) : 0; openReader(s, toc, i, hs ? hs.p : 0); };
@@ -996,13 +1540,28 @@ async function openStory(id) {
   $("#dlb", el).onclick = () => startDownload(s, toc, refresh);
   if ($("#mr", body)) $("#mr", body).onclick = () => { descCl = !descCl; $("#ds", body).classList.toggle("cl", descCl); $("#mr", body).textContent = descCl ? "Xem thêm" : "Thu gọn"; };
   $("#so", body).onclick = () => { asc = !asc; drawList(); };
+  $("#chrel", body).onclick = async () => {
+    const btn = $("#chrel", body);
+    if (btn.classList.contains("spin")) return;
+    btn.classList.add("spin");
+    try {
+      const r = await reloadStory(id);
+      s = r.story; toc = r.toc;
+      $(".sp-t", el).textContent = storyTitle(s);
+      $("h1", body).textContent = storyTitle(s);
+      $(".sp-cv", body).src = storyCover(s, 500);
+      refresh();
+      toast(r.pruned ? `Đã tải lại (${toc.length} chương, đã làm mới ${r.pruned} chương thay đổi)` : `Đã tải lại mục lục (${toc.length} chương)`);
+    } catch (e) { toast("Tải lại thất bại: " + e.message); }
+    finally { btn.classList.remove("spin"); }
+  };
   $("#chq", body).oninput = e => { q = e.target.value; drawList(); };
   if ($("#ser", body)) $("#ser", body).onclick = () => openList(s.series, "/api/stories?series=" + encodeURIComponent(s.series));
   $$(".chip[data-g]", body).forEach(b => b.onclick = () => openList(b.dataset.g, "/api/stories?genre=" + encodeURIComponent(b.dataset.g)));
   $("#spm", el).onclick = () => {
-    const sh = openSheet(`<h3>${esc(s.title)}</h3><div class="menu">${s.series ? `<button id="m-ser">Cùng series</button>` : ""}<button id="m-cp">Sao chép tên truyện</button></div>`);
+    const sh = openSheet(`<h3>${esc(storyTitle(s))}</h3><div class="menu">${s.series ? `<button id="m-ser">Cùng series</button>` : ""}<button id="m-cp">Sao chép tên truyện</button></div>`);
     if ($("#m-ser", sh)) $("#m-ser", sh).onclick = () => { closeSheet(); openList(s.series, "/api/stories?series=" + encodeURIComponent(s.series)); };
-    $("#m-cp", sh).onclick = () => { closeSheet(); copyText(s.title); toast("Đã sao chép"); };
+    $("#m-cp", sh).onclick = () => { closeSheet(); copyText(storyTitle(s)); toast("Đã sao chép"); };
   };
   body.addEventListener("scroll", () => el.classList.toggle("scr", body.scrollTop > 250), { passive: true });
   el.onclose = () => { if (dlRedraw[id] === refresh) delete dlRedraw[id]; if (tab === "lib") renderLib(); };
@@ -1173,7 +1732,7 @@ function openReader(story, toc, startIdx, startP) {
   const show = () => el.classList.toggle("hide");
   const modeLabel = () => { $("#bm", el).innerHTML = rIcon(); };
   modeLabel();
-  $(".rt", el).textContent = story.title;
+  $(".rt", el).textContent = storyTitle(story);
 
   // ---- giữ lâu một đoạn: nghe từ đây / đánh dấu / sao chép ----
   let lpT = 0, lpAt = 0, lpPt = null;
@@ -1406,27 +1965,27 @@ function openReader(story, toc, startIdx, startP) {
   window.__fontsDone = () => relayout(true);
   window.addEventListener("resize", onResize);
 
-  async function load(i, p = 0, atEnd = false) {
+  async function load(i, p = 0, atEnd = false, forceOnline = false) {
     const my = ++tok; idx = i; curCh = null; text = null; updProg();
-    const c = toc[i]; $(".rt", el).textContent = story.title + " · " + c.title;
+    const c = toc[i]; $(".rt", el).textContent = storyTitle(story) + " · " + c.title;
     scroll.className = "rscroll"; pgnum.hidden = true;
     scroll.innerHTML = `<div class="rbody"><p class="load">Đang tải...</p></div>`;
     let ch;
-    try { ch = await getChapter(story.id, c.position); }
-    catch (e) { if (my === tok) { scroll.innerHTML = `<div class="rbody"><p class="err">${esc(e.message)}<br><button class="btn" id="rtry">Thử lại</button></p></div>`; $("#rtry", el).onclick = () => load(i, p, atEnd); } return false; }
+    try { ch = await getChapter(story.id, c.position, c.title, forceOnline); }
+    catch (e) { if (my === tok) { scroll.innerHTML = `<div class="rbody"><p class="err">${esc(e.message)}<br><button class="btn" id="rtry">Thử lại</button></p></div>`; $("#rtry", el).onclick = () => load(i, p, atEnd, forceOnline); } return false; }
     if (my !== tok) return false;
     paint(ch, p, atEnd);
     saveHist(p); pushHist(story.id, c.position); updateMini();
-    if (i + 1 < toc.length) getChapter(story.id, toc[i + 1].position).catch(() => {});
+    if (i + 1 < toc.length) getChapter(story.id, toc[i + 1].position, toc[i + 1].title).catch(() => {});
     const nPf = +cfg.prefetch || 0;
-    if (nPf > 1 && wifiOk()) (async () => { for (let k = 2; k <= nPf; k++) { const nc = toc[i + k]; if (!nc || !el.isConnected || my !== tok) break; try { await getChapter(story.id, nc.position); } catch { break; } await new Promise(r => setTimeout(r, 600)); } })();
+    if (nPf > 1 && wifiOk()) (async () => { for (let k = 2; k <= nPf; k++) { const nc = toc[i + k]; if (!nc || !el.isConnected || my !== tok) break; try { await getChapter(story.id, nc.position, nc.title); } catch { break; } await new Promise(r => setTimeout(r, 600)); } })();
     return true;
   }
   async function goTo(i, o = {}) {
     if (i < 0 || i >= toc.length) return false;
     const was = o.play || tts.playing;
     tts.halt(was);
-    const ok = await load(i, o.p || 0, !!o.end);
+    const ok = await load(i, o.p || 0, !!o.end, !!o.force);
     if (ok && was) tts.start(0); else if (!ok) tts.ui();
     return ok;
   }
@@ -1435,7 +1994,7 @@ function openReader(story, toc, startIdx, startP) {
   $("#bp", el).onclick = () => goTo(idx - 1);
   $("#bn", el).onclick = () => goTo(idx + 1);
   $("#bt", el).onclick = () => {
-    const s = openSheet(`<h3>Mục lục</h3><div class="seg" id="tsg"><button data-t="c" class="on">Chương</button><button data-t="b" id="tbb"></button></div><div id="tl"></div>`);
+    const s = openSheet(`<div class="toch"><h3>Mục lục</h3><button id="trel" class="ibtn" aria-label="Tải lại mục lục">${ICON.refresh}</button></div><div class="seg" id="tsg"><button data-t="c" class="on">Chương</button><button data-t="b" id="tbb"></button></div><div id="tl"></div>`);
     sheetEl.dataset.theme = el.dataset.theme;
     const nb = () => (bm[story.id] || []).length;
     const drawC = () => {
@@ -1448,6 +2007,26 @@ function openReader(story, toc, startIdx, startP) {
       $("#tl", s).innerHTML = l.length ? l.map((b, i) => `<div class="ch bmi" data-k="${i}"><div><b>${esc(b.ct || "")}</b><small>${esc(b.txt)}</small>${b.note ? `<em>${esc(b.note)}</em>` : ""}</div><button class="x" data-bx="${i}">✕</button></div>`).join("") : `<p class="empty">Chưa có đánh dấu.<br>Giữ lâu một đoạn trong truyện để đánh dấu hoặc ghi chú.</p>`;
       $$(".bmi", s).forEach(c => c.onclick = e => { if (e.target.closest("[data-bx]")) return; const b = l[+c.dataset.k]; closeSheet(); jumpTo(b.pos, b.p); });
       $$("[data-bx]", s).forEach(x => x.onclick = () => { const b = l[+x.dataset.bx]; bm[story.id] = bm[story.id].filter(v => v !== b); if (!bm[story.id].length) delete bm[story.id]; saveBm(); markBm(); $("#tbb", s).textContent = `Đánh dấu (${nb()})`; drawB(); });
+    };
+    $("#trel", s).onclick = async () => {
+      const btn = $("#trel", s);
+      if (btn.classList.contains("spin")) return;
+      btn.classList.add("spin");
+      try {
+        const oldTitle = curTitle().trim(), oldPos = toc[idx] ? toc[idx].position : -1;
+        const r = await reloadStory(story.id);
+        story = Object.assign({}, story, r.story);
+        toc = r.toc;
+        sl.max = Math.max(1, toc.length - 1); sl.disabled = toc.length < 2;
+        let newIdx = oldTitle ? toc.findIndex(c => c.title && c.title.trim() === oldTitle) : -1;
+        if (newIdx < 0 && oldPos >= 0) newIdx = toc.findIndex(c => c.position === oldPos);
+        if (newIdx < 0) newIdx = Math.min(idx, Math.max(0, toc.length - 1));
+        idx = newIdx;
+        if ($("#tsg .on", s).dataset.t === "c") drawC();
+        await goTo(idx, { force: true });
+        toast(r.pruned ? `Đã tải lại (${toc.length} chương, làm mới ${r.pruned} chương lệch)` : `Đã tải lại mục lục (${toc.length} chương)`);
+      } catch (e) { toast("Tải lại thất bại: " + e.message); }
+      finally { btn.classList.remove("spin"); }
     };
     $("#tbb", s).textContent = `Đánh dấu (${nb()})`;
     $$("#tsg button", s).forEach(b => b.onclick = () => { $$("#tsg button", s).forEach(x => x.classList.toggle("on", x === b)); b.dataset.t === "c" ? drawC() : drawB(); });
@@ -1552,8 +2131,8 @@ function openReader(story, toc, startIdx, startP) {
     };
     tsk.addEventListener("input", () => { seeking = true; if (chunks.length > 1) $("#tcnt", el).textContent = `${Math.round(tsk.value / 1000 * (chunks.length - 1)) + 1}/${chunks.length}`; });
     tsk.addEventListener("change", () => { seeking = false; if (chunks.length > 1) T.start(Math.round(tsk.value / 1000 * (chunks.length - 1))); else cnt(); });
-    $("#ptt", el).textContent = story.title; $("#pau", el).textContent = (story.authors || []).join(", ") || story.author || "";
-    $("#tcv", el).src = img(story.cover, 700); $("#bimg", el).src = img(story.cover, 200);
+    $("#ptt", el).textContent = storyTitle(story); $("#pau", el).textContent = (story.authors || []).join(", ") || story.author || "";
+    $("#tcv", el).src = storyCover(story, 700); $("#bimg", el).src = storyCover(story, 200);
     const tlab = () => { $("#tsl", el).textContent = ss.value === "0" ? "Hẹn giờ" : ss.value[0] === "c" ? ss.selectedOptions[0].text.replace("Sau ", "") : ss.value + " phút"; };
     const T = { playing: false };
     const flush = () => { // cộng thời gian NGHE (tính theo đồng hồ, không phụ thuộc timer nền)
@@ -1832,7 +2411,7 @@ function openReader(story, toc, startIdx, startP) {
     addTime(story, 0, dt / 1000);
   }, 1000);
 
-  el._api = { title: () => story.title, ch: curTitle, playing: () => tts.playing, toggle: () => tts.toggle(), collapse: () => tts.collapse(), relayout: () => { setRbh(); relayout(true); } };
+  el._api = { title: () => storyTitle(story), ch: curTitle, playing: () => tts.playing, toggle: () => tts.toggle(), collapse: () => tts.collapse(), relayout: () => { setRbh(); relayout(true); } };
   el._leave = () => {
     if (tts.active()) { const i = stack.indexOf(el); if (i >= 0) stack.splice(i, 1); el.style.display = "none"; bg = el; updateMini(); applyBars(); }
     else pop();
@@ -1927,5 +2506,16 @@ if (native) {
     if (document.hidden) hiddenAt = Date.now();
     else if (hiddenAt && Date.now() - hiddenAt > 10 * 60 * 1000) { hiddenAt = 0; checkUpdate(false); }
   });
+}
+if (hasDrive()) {
+  setTimeout(() => {
+    syncDriveSnapshot();
+    const ds = readDriveState();
+    // Nếu đã bật tự động sao lưu lúc 00:00 mà hôm nay chưa sao lưu (vd máy tắt nguồn / mất mạng lúc 0h), tự bù ngay
+    if (ds && ds.signedIn && ds.auto && ds.lastDay !== dayKey() && !driveBusy) {
+      driveBusy = true; driveSilent = true;
+      try { AndroidDrive.backupNow(buildBackup()); } catch { driveBusy = false; driveSilent = false; }
+    }
+  }, 4000);
 }
 })();

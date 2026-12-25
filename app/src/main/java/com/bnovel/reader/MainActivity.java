@@ -3,12 +3,16 @@ package com.bnovel.reader;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
+import android.provider.MediaStore;
 import android.provider.Settings;
+import android.util.Base64;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.speech.tts.Voice;
@@ -23,6 +27,7 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
+import androidx.core.content.FileProvider;
 import androidx.webkit.WebViewAssetLoader;
 
 import com.google.android.gms.auth.api.signin.GoogleSignIn;
@@ -37,6 +42,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
@@ -370,6 +376,70 @@ public class MainActivity extends Activity {
                     s.putExtra(Intent.EXTRA_TEXT, text);
                     startActivity(Intent.createChooser(s, title));
                 } catch (Exception ignored) {}
+            });
+        }
+
+        // Lưu ảnh PNG/JPEG (data URL hoặc base64) vào thư viện ảnh (Pictures/B-novel)
+        @JavascriptInterface
+        public void saveImage(final String dataUrl, final String filename) {
+            pool.execute(() -> {
+                boolean ok = false;
+                String msg = "Không lưu được ảnh";
+                try {
+                    String b64 = dataUrl != null && dataUrl.contains(",") ? dataUrl.substring(dataUrl.indexOf(',') + 1) : dataUrl;
+                    byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
+                    String safeName = (filename == null || filename.isEmpty() ? "bnovel-wrapped.png" : filename).replaceAll("[^a-zA-Z0-9._-]", "_");
+                    String mime = safeName.toLowerCase(Locale.ROOT).endsWith(".jpg") || safeName.toLowerCase(Locale.ROOT).endsWith(".jpeg") ? "image/jpeg" : "image/png";
+                    ContentValues cv = new ContentValues();
+                    cv.put(MediaStore.Images.Media.DISPLAY_NAME, safeName);
+                    cv.put(MediaStore.Images.Media.MIME_TYPE, mime);
+                    cv.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/B-novel");
+                    cv.put(MediaStore.Images.Media.IS_PENDING, 1);
+                    Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+                    if (uri != null) {
+                        try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                            if (os != null) { os.write(bytes); os.flush(); }
+                        }
+                        cv.clear();
+                        cv.put(MediaStore.Images.Media.IS_PENDING, 0);
+                        getContentResolver().update(uri, cv, null, null);
+                        ok = true;
+                        msg = "Đã lưu ảnh vào Thư viện (Pictures/B-novel)";
+                    }
+                } catch (Exception e) {
+                    msg = "Lưu ảnh lỗi: " + (e.getMessage() != null ? e.getMessage() : "không rõ");
+                }
+                js("window.__imgSaved && window.__imgSaved(" + ok + "," + JSONObject.quote(msg) + ")");
+            });
+        }
+
+        // Chia sẻ ảnh PNG/JPEG qua FileProvider (Zalo, Facebook, Instagram...)
+        @JavascriptInterface
+        public void shareImage(final String dataUrl, final String filename, final String title) {
+            pool.execute(() -> {
+                try {
+                    String b64 = dataUrl != null && dataUrl.contains(",") ? dataUrl.substring(dataUrl.indexOf(',') + 1) : dataUrl;
+                    byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
+                    String safeName = (filename == null || filename.isEmpty() ? "bnovel-wrapped.png" : filename).replaceAll("[^a-zA-Z0-9._-]", "_");
+                    File dir = new File(getCacheDir(), "share");
+                    dir.mkdirs();
+                    File out = new File(dir, safeName);
+                    try (FileOutputStream fo = new FileOutputStream(out)) { fo.write(bytes); fo.flush(); }
+                    final Uri uri = FileProvider.getUriForFile(MainActivity.this, getPackageName() + ".fileprovider", out);
+                    final String mime = safeName.toLowerCase(Locale.ROOT).endsWith(".jpg") || safeName.toLowerCase(Locale.ROOT).endsWith(".jpeg") ? "image/jpeg" : "image/png";
+                    runOnUiThread(() -> {
+                        try {
+                            Intent s = new Intent(Intent.ACTION_SEND);
+                            s.setType(mime);
+                            s.putExtra(Intent.EXTRA_STREAM, uri);
+                            s.putExtra(Intent.EXTRA_SUBJECT, title != null ? title : "B-novel Wrapped");
+                            s.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                            startActivity(Intent.createChooser(s, title != null ? title : "Chia sẻ B-novel Wrapped"));
+                        } catch (Exception ignored) {}
+                    });
+                } catch (Exception e) {
+                    js("window.__imgSaved && window.__imgSaved(false," + JSONObject.quote("Chia sẻ ảnh lỗi: " + e.getMessage()) + ")");
+                }
             });
         }
 

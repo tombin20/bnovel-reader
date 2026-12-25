@@ -48,6 +48,8 @@ const ICON = {
   folderX: SV('<path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/><path d="M9.5 11.5l5 5M14.5 11.5l-5 5"/>'),
   info: SV('<circle cx="12" cy="12" r="9"/><path d="M12 10v6"/><circle cx="12" cy="7.5" r=".8" fill="currentColor"/>'),
   cloud: SV('<path d="M6.5 19h11a4.5 4.5 0 00.9-8.9A6 6 0 006.7 8.4 4 4 0 006.5 19z"/>'),
+  sparkle: SV('<path d="M12 3l1.9 5.6L19.5 10.5l-5.6 1.9L12 18l-1.9-5.6L4.5 10.5l5.6-1.9z"/><path d="M19 3v3M17.5 4.5h3M5 17v3M3.5 18.5h3"/>'),
+  share: SV('<circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="M8.3 10.9l7.4-4.8M8.3 13.1l7.4 4.8"/>'),
 };
 const native = window.AndroidTTS || null;
 const APP_VER = native && window.AndroidApp ? (window.AndroidApp.versionName() || "") : "";
@@ -1296,11 +1298,12 @@ function renderStats() {
   const note = !acct ? "Thống kê chỉ lưu trên máy này. Liên kết tài khoản (Cài đặt) hoặc dùng Sao lưu Google Drive để không bị mất khi cài lại app."
     : statsErr === "nosrv" ? "Máy chủ chưa hỗ trợ đồng bộ thống kê, hãy dùng Sao lưu Google Drive trong Cài đặt."
     : ss ? "Đã đồng bộ với tài khoản · " + hhmm : "Chưa đồng bộ, bấm nút đồng bộ ở Cài đặt.";
-  const serChips = seriesList.length ? `<div class="stser">
-      <button class="chip ${!statSeries ? "on" : ""}" id="st-all">Tất cả</button>
+  const serChips = `<div class="stser">
+      ${seriesList.length ? `<button class="chip ${!statSeries ? "on" : ""}" id="st-all">Tất cả</button>
       <button class="chip ${statSeries ? "on" : ""}" id="st-ser">${statSeries ? `Series: ${esc(statSeries)}` : `Series (${seriesList.length})`} ▾</button>
-      ${statSeries ? `<button class="chip" id="st-clr" aria-label="Bỏ chọn series">✕</button>` : ""}
-    </div>` : "";
+      ${statSeries ? `<button class="chip" id="st-clr" aria-label="Bỏ chọn series">✕</button>` : ""}` : ""}
+      <button class="chip wrap-btn" id="st-wrap">${ICON.sparkle}<span>Wrapped</span></button>
+    </div>`;
   view.innerHTML = `<p class="muted stnote">${esc(note)}</p>
     ${serChips}
     <div class="stc"><div class="sth">${statSeries ? `Series: ${esc(statSeries)} · ${list.length} bộ` : "Tổng"}</div><div class="stbig">${fmt(T)} <small>Tổng thời gian</small></div>
@@ -1311,6 +1314,7 @@ function renderStats() {
       <div class="tl"><small>Đọc ${fmt(s.r)}</small><small>Nghe ${fmt(s.l)}</small></div>
       <div class="stbar sm" style="width:${s.t / top * 100}%"><i class="r" style="flex:${s.r || 0.0001}"></i><i class="l" style="flex:${s.l || 0.0001}"></i></div></div></div>`).join("") : `<p class="empty">Chưa có dữ liệu.<br>Thời gian đọc và nghe sẽ được ghi lại khi bạn dùng app.</p>`}`;
   $$("[data-s]", view).forEach(b => b.onclick = () => { statSort = b.dataset.s; renderStats(); });
+  if ($("#st-wrap", view)) $("#st-wrap", view).onclick = () => openWrapped(list, R, L, T, statSeries);
   if ($("#st-all", view)) $("#st-all", view).onclick = () => { if (statSeries) { statSeries = ""; renderStats(); } };
   if ($("#st-clr", view)) $("#st-clr", view).onclick = () => { statSeries = ""; renderStats(); };
   if ($("#st-ser", view)) $("#st-ser", view).onclick = () => {
@@ -1328,6 +1332,338 @@ function renderStats() {
     if ($("#stsq", sh)) $("#stsq", sh).oninput = drawS;
     drawS();
   };
+}
+
+// ---------- B-novel Wrapped (tạo ảnh tổng kết thời gian + xòe bài bìa truyện) ----------
+window.__imgSaved = (ok, msg) => toast(msg || (ok ? "Đã lưu ảnh" : "Lưu ảnh thất bại"));
+async function loadWrappedCover(story) {
+  const tryLoad = (url, cors) => new Promise(res => {
+    if (!url) return res(null);
+    const im = new Image();
+    if (cors) im.crossOrigin = "anonymous";
+    const t = setTimeout(() => res(null), 12000);
+    im.onload = () => { clearTimeout(t); res(im.naturalWidth > 0 ? im : null); };
+    im.onerror = () => { clearTimeout(t); res(null); };
+    im.src = url;
+  });
+  if (customCov[story.id]) {
+    const im = await tryLoad(customCov[story.id], false);
+    if (im) return im;
+  }
+  if (story.cover) {
+    if (native && window.AndroidHttp) {
+      const n = await cacheImg(story.cover, 400);
+      if (n) {
+        saveImgs();
+        const im = await tryLoad("/imgcache/" + n, false);
+        if (im) return im;
+      }
+    } else {
+      const im = await tryLoad(img(story.cover, 400), true);
+      if (im) return im;
+    }
+  }
+  return null;
+}
+
+function rrectPath(ctx, x, y, w, h, r) {
+  const rr = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rr);
+  ctx.arcTo(x + w, y + h, x, y + h, rr);
+  ctx.arcTo(x, y + h, x, y, rr);
+  ctx.arcTo(x, y, x + w, y, rr);
+  ctx.closePath();
+}
+
+function fitText(ctx, text, maxW) {
+  let s = String(text || "");
+  if (ctx.measureText(s).width <= maxW) return s;
+  while (s.length > 1 && ctx.measureText(s + "…").width > maxW) s = s.slice(0, -1);
+  return s + "…";
+}
+
+function drawTrackedText(ctx, text, cx, y, spacing) {
+  const chars = [...String(text)];
+  const widths = chars.map(c => ctx.measureText(c).width);
+  const total = widths.reduce((a, b) => a + b, 0) + spacing * Math.max(0, chars.length - 1);
+  let x = cx - total / 2;
+  ctx.textAlign = "left";
+  for (let i = 0; i < chars.length; i++) {
+    ctx.fillText(chars[i], x, y);
+    x += widths[i] + spacing;
+  }
+}
+
+async function renderWrappedCanvas(readList, R, L, T, seriesName) {
+  const W = 1080, H = 1920;
+  const cv = document.createElement("canvas");
+  cv.width = W; cv.height = H;
+  const ctx = cv.getContext("2d");
+  const FONT = "system-ui,-apple-system,'Segoe UI',Roboto,'Be Vietnam Pro',sans-serif";
+
+  // 1. Nền tối sang trọng + ánh vàng dịu
+  const bgG = ctx.createLinearGradient(0, 0, 0, H);
+  bgG.addColorStop(0, "#17191f");
+  bgG.addColorStop(0.5, "#111318");
+  bgG.addColorStop(1, "#1c1813");
+  ctx.fillStyle = bgG;
+  ctx.fillRect(0, 0, W, H);
+
+  const glow1 = ctx.createRadialGradient(W / 2, 540, 20, W / 2, 540, 520);
+  glow1.addColorStop(0, "rgba(214,181,131,0.16)");
+  glow1.addColorStop(1, "rgba(214,181,131,0)");
+  ctx.fillStyle = glow1; ctx.fillRect(0, 0, W, H);
+
+  const glow2 = ctx.createRadialGradient(W / 2, 1340, 30, W / 2, 1340, 540);
+  glow2.addColorStop(0, "rgba(214,181,131,0.14)");
+  glow2.addColorStop(1, "rgba(214,181,131,0)");
+  ctx.fillStyle = glow2; ctx.fillRect(0, 0, W, H);
+
+  // Hạt ánh sao mịn (cố định hạt giống để bố cục luôn đẹp)
+  let seed = 20261225;
+  const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+  for (let i = 0; i < 42; i++) {
+    const sx = 60 + rnd() * (W - 120), sy = 60 + rnd() * (H - 120), sr = 1.2 + rnd() * 2.4;
+    ctx.fillStyle = `rgba(232,205,156,${(0.12 + rnd() * 0.32).toFixed(2)})`;
+    ctx.beginPath(); ctx.arc(sx, sy, sr, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // Viền bo mảnh ngoài cùng
+  rrectPath(ctx, 36, 36, W - 72, H - 72, 42);
+  ctx.strokeStyle = "rgba(214,181,131,0.28)";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // 2. Huy hiệu trên cùng + dòng "Bạn đã đọc XX truyện"
+  const pillText = seriesName ? "B-NOVEL WRAPPED · SERIES" : "B-NOVEL WRAPPED";
+  ctx.font = `700 24px ${FONT}`;
+  const pillW = Math.min(760, ctx.measureText(pillText).width + pillText.length * 4 + 84);
+  rrectPath(ctx, (W - pillW) / 2, 152, pillW, 60, 30);
+  ctx.fillStyle = "rgba(214,181,131,0.08)"; ctx.fill();
+  ctx.strokeStyle = "rgba(214,181,131,0.38)"; ctx.lineWidth = 2; ctx.stroke();
+  ctx.fillStyle = "#d6b583";
+  ctx.textBaseline = "middle";
+  drawTrackedText(ctx, pillText, W / 2, 182, 4);
+
+  ctx.textAlign = "center";
+  const bookCount = readList.length;
+  if (seriesName) {
+    ctx.font = `700 42px ${FONT}`;
+    ctx.fillStyle = "#e6ca99";
+    ctx.fillText(fitText(ctx, seriesName, 920), W / 2, 266);
+    ctx.font = `800 44px ${FONT}`;
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(`Bạn đã đọc ${bookCount} truyện`, W / 2, 330);
+  } else {
+    ctx.font = `800 58px ${FONT}`;
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(`Bạn đã đọc ${bookCount} truyện`, W / 2, 294);
+  }
+
+  // 3. Tổng thời gian cỡ lớn nổi bật
+  ctx.font = `600 26px ${FONT}`;
+  ctx.fillStyle = "#9da0a8";
+  drawTrackedText(ctx, "TỔNG THỜI GIAN", W / 2, 476, 5);
+
+  const totalStr = fmt(T);
+  const heroSize = totalStr.length > 9 ? 104 : totalStr.length > 7 ? 118 : 134;
+  ctx.font = `800 ${heroSize}px ${FONT}`;
+  ctx.textAlign = "center";
+  const heroG = ctx.createLinearGradient(0, 530, 0, 665);
+  heroG.addColorStop(0, "#fff9ee");
+  heroG.addColorStop(1, "#dfba7c");
+  ctx.save();
+  ctx.shadowColor = "rgba(214,181,131,0.34)";
+  ctx.shadowBlur = 32;
+  ctx.fillStyle = heroG;
+  ctx.fillText(totalStr, W / 2, 608);
+  ctx.restore();
+
+  // 4. Hộp tỉ lệ trái (Đọc) - phải (Nghe)
+  const bx = 112, by = 716, bw = W - 224, bh = 232;
+  rrectPath(ctx, bx, by, bw, bh, 30);
+  ctx.fillStyle = "rgba(255,255,255,0.038)"; ctx.fill();
+  ctx.strokeStyle = "rgba(255,255,255,0.13)"; ctx.lineWidth = 2; ctx.stroke();
+
+  const barX = bx + 42, barY = by + 42, barW = bw - 84, barH = 22;
+  rrectPath(ctx, barX, barY, barW, barH, 11);
+  ctx.fillStyle = "rgba(255,255,255,0.08)"; ctx.fill();
+  const sum = Math.max(0.001, R + L);
+  const gap = R > 0 && L > 0 ? 8 : 0;
+  let rw = R > 0 ? Math.max(22, (barW - gap) * (R / sum)) : 0;
+  let lw = L > 0 ? Math.max(22, (barW - gap) * (L / sum)) : 0;
+  if (rw + lw + gap > barW) {
+    const sc = (barW - gap) / (rw + lw);
+    rw *= sc; lw *= sc;
+  }
+  if (rw > 0) { rrectPath(ctx, barX, barY, rw, barH, 11); ctx.fillStyle = "#8fb5e6"; ctx.fill(); }
+  if (lw > 0) { rrectPath(ctx, barX + rw + gap, barY, lw, barH, 11); ctx.fillStyle = "#b8a9f0"; ctx.fill(); }
+
+  // Cột trái: Thời gian đọc
+  const lx = bx + 54, rx = W / 2 + 26;
+  ctx.fillStyle = "#8fb5e6";
+  ctx.beginPath(); ctx.arc(lx, by + 114, 10, 0, Math.PI * 2); ctx.fill();
+  ctx.textAlign = "left";
+  ctx.font = `500 28px ${FONT}`;
+  ctx.fillStyle = "#a3a6ae";
+  ctx.fillText("Thời gian đọc", lx + 24, by + 115);
+  ctx.font = `700 44px ${FONT}`;
+  ctx.fillStyle = "#ffffff";
+  ctx.fillText(fmt(R), lx + 24, by + 174);
+
+  // Cột phải: Thời gian nghe
+  ctx.fillStyle = "#b8a9f0";
+  ctx.beginPath(); ctx.arc(rx, by + 114, 10, 0, Math.PI * 2); ctx.fill();
+  ctx.font = `500 28px ${FONT}`;
+  ctx.fillStyle = "#a3a6ae";
+  ctx.fillText("Thời gian nghe", rx + 24, by + 115);
+  ctx.font = `700 44px ${FONT}`;
+  ctx.fillStyle = "#ffffff";
+  ctx.fillText(fmt(L), rx + 24, by + 174);
+
+  // 5. Xếp bìa truyện kiểu xòe bài (tối đa 7 truyện, #1 to nhất ở giữa & nổi trên cùng)
+  const top = readList.slice().sort((a, b) => b.t - a.t).slice(0, 7);
+  const imgs = await Promise.all(top.map(loadWrappedCover));
+  const SLOTS = [
+    { dx: 0,    dy: 0,   rot: 0,   w: 292, h: 438, side: "l", gold: true },
+    { dx: -178, dy: 28,  rot: -10, w: 250, h: 375, side: "l" },
+    { dx: 178,  dy: 28,  rot: 10,  w: 250, h: 375, side: "r" },
+    { dx: -308, dy: 82,  rot: -20, w: 218, h: 327, side: "l" },
+    { dx: 308,  dy: 82,  rot: 20,  w: 218, h: 327, side: "r" },
+    { dx: -410, dy: 150, rot: -30, w: 188, h: 282, side: "l" },
+    { dx: 410,  dy: 150, rot: 30,  w: 188, h: 282, side: "r" },
+  ];
+  const cy = 1320;
+  // Vẽ từ truyện đọc nhanh hơn (#7..#2) tới truyện đọc lâu nhất (#1) để truyện đọc lâu luôn đè lên trên
+  for (let i = top.length - 1; i >= 0; i--) {
+    const sl = SLOTS[i], st = top[i], im = imgs[i];
+    ctx.save();
+    ctx.translate(W / 2 + sl.dx, cy + sl.dy);
+    ctx.rotate(sl.rot * Math.PI / 180);
+    const x = -sl.w / 2, y = -sl.h / 2, rad = 22;
+
+    // Bóng đổ tạo chiều sâu xếp lớp
+    ctx.save();
+    rrectPath(ctx, x, y, sl.w, sl.h, rad);
+    ctx.shadowColor = sl.gold ? "rgba(0,0,0,0.78)" : "rgba(0,0,0,0.62)";
+    ctx.shadowBlur = sl.gold ? 42 : 28;
+    ctx.shadowOffsetY = 14;
+    ctx.fillStyle = "#1c1f26";
+    ctx.fill();
+    ctx.restore();
+
+    // Ảnh bìa cắt vừa khung (object-fit: cover)
+    ctx.save();
+    rrectPath(ctx, x, y, sl.w, sl.h, rad);
+    ctx.clip();
+    if (im) {
+      const sc = Math.max(sl.w / im.naturalWidth, sl.h / im.naturalHeight);
+      const dw = im.naturalWidth * sc, dh = im.naturalHeight * sc;
+      ctx.drawImage(im, -dw / 2, -dh / 2, dw, dh);
+    } else {
+      const ph = ctx.createLinearGradient(x, y, x + sl.w, y + sl.h);
+      ph.addColorStop(0, "#2d3240"); ph.addColorStop(1, "#181b22");
+      ctx.fillStyle = ph; ctx.fillRect(x, y, sl.w, sl.h);
+      ctx.fillStyle = "#d6b583"; ctx.textAlign = "center"; ctx.font = `700 ${Math.round(sl.w * 0.1)}px ${FONT}`;
+      ctx.fillText(fitText(ctx, storyTitle(st), sl.w - 30), 0, 0);
+    }
+    ctx.restore();
+
+    // Viền bìa (#1 viền vàng sáng)
+    rrectPath(ctx, x, y, sl.w, sl.h, rad);
+    if (sl.gold) {
+      ctx.save();
+      ctx.shadowColor = "rgba(227,193,136,0.45)"; ctx.shadowBlur = 18;
+      ctx.strokeStyle = "#e6c58b"; ctx.lineWidth = 4.5; ctx.stroke();
+      ctx.restore();
+    } else {
+      ctx.strokeStyle = "rgba(255,255,255,0.2)"; ctx.lineWidth = 2; ctx.stroke();
+    }
+
+    // Nhãn thứ hạng #1..#7 đặt phía mép ngoài để không bị bìa phía trước che
+    const badge = "#" + (i + 1);
+    const bFont = sl.gold ? 26 : 22;
+    const bw2 = sl.gold ? 64 : 52, bh2 = sl.gold ? 42 : 34;
+    const bx2 = sl.side === "r" ? (x + sl.w - bw2 - 14) : (x + 14);
+    const by2 = y + 14;
+    rrectPath(ctx, bx2, by2, bw2, bh2, 11);
+    ctx.fillStyle = sl.gold ? "rgba(235,205,152,0.95)" : "rgba(244,239,232,0.88)";
+    ctx.fill();
+    ctx.font = `800 ${bFont}px ${FONT}`;
+    ctx.fillStyle = "#17181c";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(badge, bx2 + bw2 / 2, by2 + bh2 / 2 + 1);
+
+    ctx.restore();
+  }
+
+  // 6. Tên + thời gian của truyện #1 phía dưới bộ bài
+  if (top[0]) {
+    const topName = storyTitle(top[0]);
+    const suffix = " · " + fmt(top[0].t);
+    ctx.font = `600 32px ${FONT}`;
+    const sufW = ctx.measureText(suffix).width;
+    const maxNameW = Math.max(200, 900 - sufW);
+    const shortName = fitText(ctx, topName, maxNameW);
+    const nameW = ctx.measureText(shortName).width;
+    const startX = (W - (nameW + sufW)) / 2;
+    ctx.textAlign = "left"; ctx.textBaseline = "middle";
+    ctx.fillStyle = "#d6b583";
+    ctx.fillText(shortName, startX, 1618);
+    ctx.fillStyle = "#a3a6ae";
+    ctx.fillText(suffix, startX + nameW, 1618);
+  }
+
+  // 7. Chân trang
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.font = `500 28px ${FONT}`;
+  ctx.fillStyle = "#7b7e86";
+  ctx.fillText("B-novel Reader", W / 2, 1812);
+
+  return cv;
+}
+
+async function openWrapped(list, R, L, T, seriesName) {
+  const readList = (list || []).filter(s => s.t > 0);
+  if (!readList.length) { toast("Chưa có dữ liệu đọc để tạo Wrapped"); return; }
+  const sh = openSheet(`<div class="wrap-sh">
+    <div class="toch"><h3>B-novel Wrapped</h3><button class="ibtn" id="wr-x" aria-label="Đóng">${ICON.close}</button></div>
+    <div class="wrap-stage" id="wr-stage"><p class="load">Đang tạo ảnh Wrapped...</p></div>
+    <div class="wrap-acts" id="wr-acts" hidden>
+      <button class="btn solid" id="wr-save">${ICON.download}<span>Lưu ảnh</span></button>
+      <button class="btn" id="wr-share">${ICON.share}<span>Chia sẻ</span></button>
+    </div>
+  </div>`);
+  $("#wr-x", sh).onclick = closeSheet;
+  try {
+    const cv = await renderWrappedCanvas(readList, R, L, T, seriesName);
+    const dataUrl = cv.toDataURL("image/png");
+    const fname = `bnovel-wrapped-${dayKey()}.png`;
+    if (!sh.isConnected) return;
+    $("#wr-stage", sh).innerHTML = `<img class="wrap-img ld" src="${dataUrl}" alt="B-novel Wrapped">`;
+    $("#wr-acts", sh).hidden = false;
+    $("#wr-save", sh).onclick = () => {
+      if (native && window.AndroidApp && AndroidApp.saveImage) {
+        toast("Đang lưu ảnh...");
+        AndroidApp.saveImage(dataUrl, fname);
+      } else {
+        const a = document.createElement("a"); a.href = dataUrl; a.download = fname; a.click();
+        toast("Đã tải ảnh xuống");
+      }
+    };
+    $("#wr-share", sh).onclick = () => {
+      if (native && window.AndroidApp && AndroidApp.shareImage) {
+        AndroidApp.shareImage(dataUrl, fname, "B-novel Wrapped");
+      } else {
+        const a = document.createElement("a"); a.href = dataUrl; a.download = fname; a.click();
+        toast("Đã tải ảnh để chia sẻ");
+      }
+    };
+  } catch (e) {
+    if (sh.isConnected) $("#wr-stage", sh).innerHTML = `<p class="err">Không tạo được ảnh: ${esc(e.message || "lỗi")}</p>`;
+  }
 }
 
 // ---------- Cài đặt ----------
